@@ -22,6 +22,7 @@
 #include "dobby.h"
 #include "debug_log.h"
 #include "postfx_core.h"
+#include "chpe_hook.h"
 
 #include <d3d11.h>
 #include <math.h>
@@ -66,8 +67,13 @@ static int g_clearLogN = 0;
 static unsigned g_clearCalls = 0;          // every call that reaches ClearDsvHook (diagnostics)
 static void* g_clearTarget = NULL;         // function address that was in vtable slot 53 when we hooked
 
+// Windows on ARM (CHPE inline hook, chpe_hook.c): while non-zero, calls to ClearDepthStencilView run the original
+// instead of ClearDsvHook. ClearDsvHook sets it around its own work, so its call of the original through the function's
+// own address does not come back into the hook. Unused (but harmless) with the other hook methods.
+static volatile long g_clearPass = 0;
+
 static int DeviceCheck(ID3D11Device* dev);
-static void STDMETHODCALLTYPE ClearDsvHook(ID3D11DeviceContext* self, ID3D11DepthStencilView* dsv, UINT flags, FLOAT d, UINT8 st) {
+static void ClearDsvHookBody(ID3D11DeviceContext* self, ID3D11DepthStencilView* dsv, UINT flags, FLOAT d, UINT8 st) {
     g_clearCalls++;
     if (dsv && g_mainDepth && g_enabled) {
         ID3D11Resource* res = NULL;
@@ -103,6 +109,12 @@ static void STDMETHODCALLTYPE ClearDsvHook(ID3D11DeviceContext* self, ID3D11Dept
         }
     }
     g_origClear(self, dsv, flags, d, st);
+}
+static void STDMETHODCALLTYPE ClearDsvHook(ID3D11DeviceContext* self, ID3D11DepthStencilView* dsv, UINT flags, FLOAT d, UINT8 st) {
+    long outer = g_clearPass;
+    g_clearPass = 1;
+    ClearDsvHookBody(self, dsv, flags, d, st);
+    g_clearPass = outer;
 }
 
 
@@ -249,6 +261,93 @@ static void FxFrame(void) {
     }
 }
 
+// ---- Diagnostics for the Windows-on-ARM crash (PR #1) ----
+// What is at the ClearDepthStencilView entry before we hook it? Logs the first bytes, the module that contains it and, if that
+// module is a CHPE image (x86 DLL with built-in ARM64 code, as Windows on ARM ships them in SyChpe32), whether the address lies
+// in one of its native ARM64 code ranges. Behaviour is unchanged; this only writes to postfx.log.
+static void DiagHost(void) {
+    typedef BOOL (WINAPI *IsWow64Process2_t)(HANDLE, USHORT*, USHORT*);
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    IsWow64Process2_t f = k ? (IsWow64Process2_t)GetProcAddress(k, "IsWow64Process2") : NULL;
+    USHORT proc = 0, native = 0;
+    if (!g_logf) return;
+    if (f && f(GetCurrentProcess(), &proc, &native))
+        fprintf(g_logf, "postfx: diag host: process machine 0x%04x, native machine 0x%04x (0xaa64 = ARM64, 0x8664 = x64)\n", proc, native);
+    else
+        fprintf(g_logf, "postfx: diag host: IsWow64Process2 not available\n");
+}
+
+static void DiagChpe(HMODULE mod, uintptr_t addr) {
+    const BYTE* base = (const BYTE*)mod;
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+    const IMAGE_NT_HEADERS32* nt;
+    const IMAGE_DATA_DIRECTORY* dd;
+    const BYTE* lc;
+    const DWORD* meta;
+    const DWORD* range;
+    DWORD rva = (DWORD)(addr - (uintptr_t)base), lcSize, chpeVa, cnt, i;
+    int found = 0;
+    if (IsBadReadPtr(dos, sizeof *dos) || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (const IMAGE_NT_HEADERS32*)(base + dos->e_lfanew);
+    if (IsBadReadPtr(nt, sizeof *nt) || nt->Signature != IMAGE_NT_SIGNATURE) return;
+    fprintf(g_logf, "  pe: machine 0x%04x, timestamp 0x%08lx, size 0x%lx\n", nt->FileHeader.Machine,
+            (unsigned long)nt->FileHeader.TimeDateStamp, (unsigned long)nt->OptionalHeader.SizeOfImage);
+    dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
+    if (!dd->VirtualAddress || dd->Size < 4) { fprintf(g_logf, "  no load config -> not a CHPE image\n"); return; }
+    lc = base + dd->VirtualAddress;
+    if (IsBadReadPtr(lc, 4)) return;
+    lcSize = *(const DWORD*)lc;
+    // IMAGE_LOAD_CONFIG_DIRECTORY32.CHPEMetadataPointer is at offset 124 (a VA, not an RVA)
+    if (lcSize < 128 || IsBadReadPtr(lc, 128)) { fprintf(g_logf, "  load config size %lu, no CHPE field -> not a CHPE image\n", (unsigned long)lcSize); return; }
+    chpeVa = *(const DWORD*)(lc + 124);
+    if (!chpeVa) { fprintf(g_logf, "  load config size %lu, CHPEMetadataPointer 0 -> not a CHPE image (plain x86)\n", (unsigned long)lcSize); return; }
+    // IMAGE_CHPE_METADATA_X86: Version, CHPECodeAddressRangeOffset (RVA), CHPECodeAddressRangeCount, ...
+    meta = (const DWORD*)(uintptr_t)chpeVa;
+    if (IsBadReadPtr(meta, 12)) { fprintf(g_logf, "  CHPE metadata at 0x%08lx unreadable\n", (unsigned long)chpeVa); return; }
+    cnt = meta[2];
+    fprintf(g_logf, "  CHPE image: metadata v%lu at 0x%08lx, %lu code ranges at rva 0x%lx\n",
+            (unsigned long)meta[0], (unsigned long)chpeVa, (unsigned long)cnt, (unsigned long)meta[1]);
+    range = (const DWORD*)(base + meta[1]);
+    if (cnt > 65536 || IsBadReadPtr(range, cnt * 8)) { fprintf(g_logf, "  code range table unreadable\n"); return; }
+    // IMAGE_CHPE_RANGE_ENTRY: StartOffset (bit 0 = NativeCode, rest = RVA), Length
+    for (i = 0; i < cnt; i++) {
+        DWORD start = range[2 * i] & ~1u, len = range[2 * i + 1], nat = range[2 * i] & 1u;
+        if (i < 12) fprintf(g_logf, "    range %lu: rva 0x%08lx..0x%08lx %s\n", (unsigned long)i, (unsigned long)start, (unsigned long)(start + len), nat ? "ARM64" : "x86");
+        if (rva >= start && rva < start + len) {
+            found = 1;
+            fprintf(g_logf, "  -> rva 0x%lx is in range %lu (0x%08lx..0x%08lx): %s code\n", (unsigned long)rva, (unsigned long)i,
+                    (unsigned long)start, (unsigned long)(start + len), nat ? "NATIVE ARM64" : "x86");
+        }
+    }
+    if (!found) fprintf(g_logf, "  -> rva 0x%lx is in none of the code ranges\n", (unsigned long)rva);
+}
+
+static void DiagCodeAddr(const char* what, const void* p, int depth) {
+    HMODULE mod = NULL;
+    char path[MAX_PATH] = "?";
+    char hex[3 * 32 + 1];
+    const BYTE* b = (const BYTE*)p;
+    const void* next = NULL;
+    int i, n = 0;
+    if (!g_logf || !p) return;
+    hex[0] = 0;
+    if (!IsBadReadPtr(p, 32)) for (i = 0; i < 32; i++) n += sprintf(hex + n, "%02x ", b[i]);
+    else strcpy(hex, "(unreadable)");
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)p, &mod) && mod)
+        GetModuleFileNameA(mod, path, sizeof path);
+    else
+        mod = NULL;
+    fprintf(g_logf, "postfx: diag %s %p in %s (base %p, rva 0x%lx)\n  bytes: %s\n", what, p, mod ? path : "(no module)", (void*)mod,
+            mod ? (unsigned long)((uintptr_t)p - (uintptr_t)mod) : 0UL, hex);
+    if (mod) DiagChpe(mod, (uintptr_t)p);
+    // follow one x86 jump at the entry (stub that forwards elsewhere)
+    if (n && b[0] == 0xE9) next = b + 5 + *(const int32_t*)(b + 1);
+    else if (n && b[0] == 0x8B && b[1] == 0xFF && b[2] == 0xE9) next = b + 7 + *(const int32_t*)(b + 3);   // mov edi,edi; jmp
+    else if (n && b[0] == 0xFF && b[1] == 0x25) { const void* const* slot = *(const void* const* const*)(b + 2); if (!IsBadReadPtr(slot, 4)) next = *slot; }
+    fflush(g_logf);
+    if (next && depth < 2) DiagCodeAddr("-> jump target", next, depth + 1);
+}
+
 static int g_clearHooked = 0;
 static int IsWine(void) {
     HMODULE n = GetModuleHandleA("ntdll.dll");
@@ -260,7 +359,19 @@ static void HookClear(ID3D11DeviceContext* ctx) {
     g_clearHooked = 1;
     vt = *(void***)ctx;
     g_clearTarget = vt[VT_CLEAR_DSV];
-    if (!IsWine()) {
+    DiagHost();
+    DiagCodeAddr("ClearDepthStencilView entry", g_clearTarget, 0);
+    if (!IsWine() && Chpe_IsNativeCode(g_clearTarget)) {
+        // Windows on ARM: d3d11.dll is a CHPE image (SyChpe32) and the function is native ARM64 code, so an x86 detour
+        // cannot work there. Hook it in ARM64 instead (chpe_hook.c); the original is called through its own address.
+        char msg[320];
+        int r;
+        g_origClear = (ClearDsvFn)g_clearTarget;              // set before the hook goes live
+        r = Chpe_HookStdcall5(g_clearTarget, (void*)ClearDsvHook, &g_clearPass, msg, sizeof msg);
+        inl = (r == 0);
+        if (g_logf) { fprintf(g_logf, "postfx: ClearDepthStencilView %s%s\n", inl ? "" : "CHPE inline hook FAILED: ", msg); fflush(g_logf); }
+        if (inl) DiagCodeAddr("entry after CHPE hook", g_clearTarget, 2);
+    } else if (!IsWine()) {
         // native Windows: the D3D11 runtime rewrites the context's method table while the game runs, so a vtable patch
         // only survives the first frames. Detour the function itself instead.
         int r;
@@ -268,6 +379,10 @@ static void HookClear(ID3D11DeviceContext* ctx) {
         r = DobbyHook(g_clearTarget, (dobby_dummy_func_t)ClearDsvHook, (dobby_dummy_func_t*)&g_origClear);
         inl = (r == 0 && g_origClear != NULL);
         if (g_logf) { fprintf(g_logf, "postfx: ClearDepthStencilView inline hook %s (target %p, trampoline %p, vtable %p, r=%d)\n", inl ? "OK" : "FAILED", g_clearTarget, (void*)g_origClear, (void*)vt, r); fflush(g_logf); }
+        if (inl) {   // what Dobby wrote over the entry and what it copied into the trampoline (depth 2: do not follow jumps)
+            DiagCodeAddr("entry after DobbyHook", g_clearTarget, 2);
+            DiagCodeAddr("Dobby trampoline", (const void*)g_origClear, 2);
+        }
     }
     if (!inl) {
         if (!VirtualProtect(&vt[VT_CLEAR_DSV], sizeof(void*), PAGE_READWRITE, &old)) { if (g_logf) { fprintf(g_logf, "postfx: VirtualProtect failed\n"); fflush(g_logf); } return; }
