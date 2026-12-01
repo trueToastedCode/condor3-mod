@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-const USAGE: &str = "usage:  tiles2condor_v2 <export_dir> [<export_dir> ...] <config.json> <Landscapes_dir>/<Name> [--work DIR] [--budget SECONDS] [--only STAGE] [--threads N] [--cpu]
+const USAGE: &str = "usage:  tiles2condor_v2 <export_dir> [<export_dir> ...] <config.json> <Landscapes_dir>/<Name> [--work DIR] [--budget SECONDS] [--only STAGE] [--threads N] [--cpu] [--allow-soft-gpu]
 
   export_dir   one or more folders with tileset.json, tiles/*.glb and (recommended) location.json. Several exports are merged; a tile that
                occurs twice is used once. The exports may mix any number of detail levels: at every place the FINEST tile wins.
@@ -16,7 +16,8 @@ const USAGE: &str = "usage:  tiles2condor_v2 <export_dir> [<export_dir> ...] <co
 Stages (each skips what already exists in the work folder / output): plan, scan, terrain, render, fill, base, airports.
 --only STAGE runs just that stage. --budget stops cleanly after that many seconds (exit code 2; run the same command again to continue).
 --threads limits the CPU cores used (default: all). --cpu renders on the CPU instead of the GPU (practically the same results;
-also used automatically when no GPU is found). --selftest checks the GPU texture encoder against the CPU one.
+also used automatically when no GPU is found). --allow-soft-gpu accepts a software Vulkan adapter (Mesa lavapipe, SwiftShader) as the GPU
+instead of falling back to --cpu (untested territory: try --selftest --allow-soft-gpu first). --selftest checks the GPU texture encoder against the CPU one.
 The work folder defaults to <first export_dir>/_condor_work_v2 (not interchangeable with the v1 or Python work folders).
 T2C_PROF=1 in the environment prints where the time went.";
 
@@ -39,7 +40,7 @@ pub fn cf(v: &serde_json::Value, k: &str, d: f64) -> f64 { v[k].as_f64().unwrap_
 fn selftest() {
     let mut s = 12345u64;
     let mut rnd = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 33) as u8 };
-    let dev = gpu::Dev::new(false, &[0]);
+    let dev = gpu::Dev::new(false, std::env::args().any(|a| a == "--allow-soft-gpu"), &[0]);
     log(&format!("device: {}", dev.name()));
     for &(n, w) in &[(1usize, 512usize), (8, 2048), (1, 4096), (1, 8192)] {
         // smooth-ish picture with noise, like a photo
@@ -58,11 +59,12 @@ fn main() {
     secs();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|s| s.as_str()) == Some("--selftest") { selftest(); return; }
-    let mut pos = vec![]; let mut opt = std::collections::HashMap::new(); let mut force_cpu = false;
+    let mut pos = vec![]; let mut opt = std::collections::HashMap::new(); let mut force_cpu = false; let mut allow_soft = false;
     let mut i = 0;
     while i < args.len() {
         if ["--work", "--budget", "--only", "--threads"].contains(&args[i].as_str()) && i + 1 < args.len() { opt.insert(args[i].clone(), args[i + 1].clone()); i += 2; }
         else if args[i] == "--cpu" { force_cpu = true; i += 1; }
+        else if args[i] == "--allow-soft-gpu" { allow_soft = true; i += 1; }
         else if args[i].starts_with("--") { eprintln!("unknown option {}\n\n{}", args[i], USAGE); std::process::exit(1); }
         else { pos.push(args[i].clone()); i += 1; }
     }
@@ -90,7 +92,7 @@ fn main() {
     tick("plan", &mut times);
     std::fs::create_dir_all(&out).expect("cannot create the output folder");
     let needs_dev = run("scan") || run("render") || run("fill");
-    let dev = if needs_dev { let (bits, _) = plan.mask_bits(); let d = gpu::Dev::new(force_cpu, &bits); log(&format!("raster on {}", d.name())); Some(d) } else { None };
+    let dev = if needs_dev { let (bits, _) = plan.mask_bits(); let d = gpu::Dev::new(force_cpu, allow_soft, &bits); log(&format!("raster on {}", d.name())); Some(d) } else { None };
     tick("device", &mut times);
     if run("scan") && !scan::stage_scan(&plan, dev.as_ref().unwrap(), &work) { stop(); }
     tick("scan", &mut times);

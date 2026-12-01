@@ -5,7 +5,7 @@ Rewrite of `rust/tiles2condor` (v1). Same command line, same config file, same o
 
     scripts/build_rust.sh v2          # from the repo root (Windows: scripts\build_rust.bat v2) -> bin/tiles2condor_v2
     cd rust/tiles2condor_v2 && cargo build --release   # the same by hand
-    target/release/tiles2condor_v2 <export_dir> [<export_dir> ...] <config.json> <Landscapes_dir>/<Name> [--work DIR] [--budget S] [--only STAGE] [--threads N] [--cpu]
+    target/release/tiles2condor_v2 <export_dir> [<export_dir> ...] <config.json> <Landscapes_dir>/<Name> [--work DIR] [--budget S] [--only STAGE] [--threads N] [--cpu] [--allow-soft-gpu]
     target/release/tiles2condor_v2 --selftest     # GPU vs CPU texture encoder: identical bytes? + timings
 
 Work folder default: `<first export_dir>/_condor_work_v2`. Manual for the config and the outputs: `docs/TILES2CONDOR.md`.

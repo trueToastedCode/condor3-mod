@@ -41,8 +41,8 @@ pub trait Canvas {
 
 pub enum Dev { Gpu(Box<Gpu>), Cpu(Vec<u32>) }
 impl Dev {
-    pub fn new(force_cpu: bool, mask: &[u32]) -> Dev {
-        if !force_cpu { match Gpu::new(mask) { Ok(g) => return Dev::Gpu(Box::new(g)), Err(e) => crate::log(&format!("no usable GPU ({}): using the CPU", e)) } }
+    pub fn new(force_cpu: bool, allow_soft: bool, mask: &[u32]) -> Dev {
+        if !force_cpu { match Gpu::new(mask, allow_soft) { Ok(g) => return Dev::Gpu(Box::new(g)), Err(e) => crate::log(&format!("no usable GPU ({}): using the CPU", e)) } }
         Dev::Cpu(mask.to_vec())
     }
     /// upload a batch (GPU) or keep it (CPU); thread-safe
@@ -169,11 +169,11 @@ const STOR: wgpu::BufferBindingType = wgpu::BufferBindingType::Storage { read_on
 const UNI: wgpu::BufferBindingType = wgpu::BufferBindingType::Uniform;
 
 impl Gpu {
-    fn new(mask: &[u32]) -> Result<Gpu, String> {
+    fn new(mask: &[u32], allow_soft: bool) -> Result<Gpu, String> {
         let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..Default::default() });
         let ad = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })).map_err(|e| e.to_string())?;
         let info = ad.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu { return Err("only a software adapter".into()); }
+        if info.device_type == wgpu::DeviceType::Cpu && !allow_soft { return Err("only a software adapter (use --allow-soft-gpu to accept it)".into()); }
         let lim = ad.limits();
         if lim.max_texture_dimension_2d < 8192 { return Err("textures of 8192 px are not supported".into()); }
         let (dev, q) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: lim, memory_hints: wgpu::MemoryHints::Performance, trace: wgpu::Trace::Off })).map_err(|e| e.to_string())?;
