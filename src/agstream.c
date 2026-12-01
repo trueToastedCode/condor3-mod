@@ -222,6 +222,11 @@ static volatile double g_gx, g_gy, g_gz; // glider position (main thread copies 
 static volatile int g_haveGlider, g_haveCam;
 static volatile double g_cx, g_cy, g_cz, g_K = 923.0;   // camera position (world), pixels per radian (viewport height * m11 / 2)
 static unsigned g_ticks, g_created, g_freed, g_dropped, g_texMissing, g_emptyChunks; static unsigned long long g_bytesIn;
+static uint32_t      g_cap;              // chunk arrays are allocated for this many (big landscapes: g_L.n_chunks grows up to it)
+static volatile DWORD* g_retry;          // big landscapes: the helper is still reading the chunk's tile, ask again after this tick
+static uint32_t**    g_partKeys;         // main thread: per chunk model, the texture key of every part (NO_KEY = none)
+#define NO_KEY 0xffffffffu
+static unsigned g_pendingN, g_layouts;
 static double g_ioMs, g_cpuMs;
 
 static uint32_t World(void)  { uintptr_t p = RD(G(VAR_WORLD)); return Ok(p, 4) ? RD(p) : 0; }
@@ -583,16 +588,16 @@ static void FreeQueued(void) {                                   // stream threa
     }
 }
 static void FreeModel(int c) {
-    uint32_t m = g_model[c], list = g_listPtr, keys[64]; int i, n, nk = 0, lod = g_res[c];
+    uint32_t m = g_model[c], list = g_listPtr, keys[1]; int i, n, nk = 0; uint32_t* pk = g_partKeys ? g_partKeys[c] : NULL;
     double tf0 = Now();
     if (!m) return;
     if (list && (i = ListIndex(list, m)) >= 0) DCall(G(FN_LIST_DELETE), list, (uint32_t)i, 0);
     n = (int)RD(m + 8);
-    for (i = 0; i < n; i++) {
-        uint32_t part = RD(RD(m + 4) + 4 * i), srv = RD(part + 0x14c), k;
-        if (!srv) continue;
+    for (i = 0; i < n; i++) {                                     // borrowed SRVs out of the parts (the keys say whose they are)
+        uint32_t part = RD(RD(m + 4) + 4 * i);
+        if (!RD(part + 0x14c)) continue;
         *(uint32_t*)(uintptr_t)(part + 0x14c) = 0;
-        for (k = 0; lod >= 0 && k < g_L.n_textures && nk < 64; k++) { uint32_t key = TexKey((int)k, lod); if ((uint32_t)(uintptr_t)g_tex[key].srv == srv) { keys[nk++] = key; break; } }
+        if (pk && pk[i] != NO_KEY && !nk) keys[nk++] = pk[i];
     }
     if (g_refLog >= 3 && FreeLater(m)) ;                          // destructor on the stream thread
     else if (g_refLog < 3) {
@@ -607,7 +612,7 @@ static void FreeModel(int c) {
         ID3D11ShaderResourceView* s = g_tex[keys[0]].srv; ULONG r = ID3D11ShaderResourceView_AddRef(s); ID3D11ShaderResourceView_Release(s);
         ALog("free chunk %d: srv refcount after free %lu (users %d)", c, r - 1, g_tex[keys[0]].users); g_refLog++;
     }
-    for (i = 0; i < nk; i++) TexRelease(keys[i]);
+    if (pk) { for (i = 0; i < n; i++) if (pk[i] != NO_KEY) TexRelease(pk[i]); free(pk); g_partKeys[c] = NULL; }
     if (g_vb[c]) BufToPool(g_vb[c], D3D11_BIND_VERTEX_BUFFER);
     if (g_ib[c]) BufToPool(g_ib[c], D3D11_BIND_INDEX_BUFFER);
     g_vb[c] = g_ib[c] = NULL;
@@ -699,13 +704,16 @@ static int StageJob(Job* j, uint32_t list) {
     *(uint32_t*)(uintptr_t)(m + 0x8c) = RD(m + 0x100); *(uint32_t*)(uintptr_t)(m + 0x90) = RD(m + 0x104); *(uint32_t*)(uintptr_t)(m + 0x94) = 0;
     if (j->lod != 0 || !j->arr) DCall(G(FN_MODEL_FREEARR), m, 0, 0);   // no-op when the stream thread already did it
     g_needArr[j->chunk] = 0;
-    for (i = 0; i < h->n_parts && !g_noGpu; i++) if (p[i].texture >= 0) {
-        uint32_t key = TexKey(p[i].texture, j->lod), part = RD(RD(m + 4) + 4 * i);
-        if (!g_tex[key].srv) continue;                           // texture the helper could not deliver
-        *(uint32_t*)(uintptr_t)(part + 0x14c) = (uint32_t)(uintptr_t)g_tex[key].srv;   // borrowed: FreeModel clears it first
-        g_tex[key].users++; g_tex[key].lastUse = g_ticks;
-    }
-    if (g_model[j->chunk]) FreeModel(j->chunk);
+    {   uint32_t* keys = malloc((size_t)h->n_parts * 4 + 4);
+        for (i = 0; i < h->n_parts; i++) keys[i] = NO_KEY;
+        for (i = 0; i < h->n_parts && !g_noGpu; i++) if (p[i].texture >= 0) {
+            uint32_t key = TexKey(p[i].texture, j->lod), part = RD(RD(m + 4) + 4 * i);
+            if (!g_tex[key].srv) continue;                       // texture the helper could not deliver
+            *(uint32_t*)(uintptr_t)(part + 0x14c) = (uint32_t)(uintptr_t)g_tex[key].srv;   // borrowed: FreeModel clears it first
+            g_tex[key].users++; g_tex[key].lastUse = g_ticks; keys[i] = key;
+        }
+        if (g_model[j->chunk]) FreeModel(j->chunk);              // the old model (its own keys)
+        free(g_partKeys[j->chunk]); g_partKeys[j->chunk] = keys; }
     g_vb[j->chunk] = j->vb; g_ib[j->chunk] = j->ib;
     if (!g_noGpu) DCall(G(FN_LIST_ADD), list, m, 0);
     g_model[j->chunk] = m; g_res[j->chunk] = j->lod; g_pend[j->chunk] = -1;
@@ -732,7 +740,7 @@ static void ResetAll(const char* why) {
     for (;;) { Job* j; EnterCriticalSection(&g_qlock); j = g_qhead; if (j) { g_qhead = j->next; if (!g_qhead) g_qtail = NULL; g_qn--; } LeaveCriticalSection(&g_qlock); if (!j) break; JobDrop(j); }
     while (g_treeBusy >= 0) Sleep(1);
     for (c = 0; g_treeFor && c < g_L.n_chunks; c++) g_treeFor[c] = 0;
-    for (c = 0; g_model && c < g_L.n_chunks; c++) { g_model[c] = 0; g_res[c] = -1; if (g_vb[c]) ID3D11Buffer_Release(g_vb[c]); if (g_ib[c]) ID3D11Buffer_Release(g_ib[c]); g_vb[c] = g_ib[c] = NULL; }
+    for (c = 0; g_model && c < g_L.n_chunks; c++) { g_model[c] = 0; g_res[c] = -1; free(g_partKeys[c]); g_partKeys[c] = NULL; if (g_vb[c]) ID3D11Buffer_Release(g_vb[c]); if (g_ib[c]) ID3D11Buffer_Release(g_ib[c]); g_vb[c] = g_ib[c] = NULL; }
     for (c = 0; g_tex && c < g_L.n_textures * g_L.n_lods; c++) { if (g_tex[c].srv) { ID3D11ShaderResourceView_Release(g_tex[c].srv); ID3D11Texture2D_Release(g_tex[c].tex); } g_tex[c].srv = NULL; g_tex[c].tex = NULL; g_tex[c].users = 0; g_texHave[c] = 0; }
 }
 
@@ -912,11 +920,15 @@ static int OpenInHelper(void) {
     memcpy(&g_L, g_cl.arena, sizeof g_L);
     if (g_L.n_lods > C3H_MAX_LOD) g_L.n_lods = C3H_MAX_LOD;
     free(g_info); free(g_box); free(g_zb); free((void*)g_want); free((void*)g_res); free((void*)g_pend); free((void*)g_needArr); free(g_model); free(g_tex); free((void*)g_texHave); free((void*)g_texBad); free(g_treeFor);
-    g_info = malloc(g_L.n_chunks * sizeof *g_info + 1); memcpy(g_info, g_cl.arena + sizeof g_L, g_L.n_chunks * sizeof *g_info);
-    g_box = malloc(g_L.n_chunks * 16 + 16); g_zb = malloc(g_L.n_chunks * 8 + 8); g_want = malloc(g_L.n_chunks * 4 + 4); g_res = malloc(g_L.n_chunks * 4 + 4);
-    g_pend = malloc(g_L.n_chunks * 4 + 4); g_needArr = calloc(g_L.n_chunks + 1, 1); g_model = calloc(g_L.n_chunks + 1, 4); g_treeFor = calloc(g_L.n_chunks + 1, 4);
-    free(g_vb); free(g_ib); g_vb = calloc(g_L.n_chunks + 1, sizeof *g_vb); g_ib = calloc(g_L.n_chunks + 1, sizeof *g_ib);
+    free((void*)g_retry); if (g_partKeys) { for (i = 0; i < (int)g_cap; i++) free(g_partKeys[i]); free(g_partKeys); }
+    g_cap = g_L.max_chunks > g_L.n_chunks ? g_L.max_chunks : g_L.n_chunks;   // big landscapes: room for the pieces of tiles split later
+    g_info = calloc(g_cap + 1, sizeof *g_info); memcpy(g_info, g_cl.arena + sizeof g_L, g_L.n_chunks * sizeof *g_info);
+    g_box = calloc(g_cap + 1, 16); g_zb = calloc(g_cap + 1, 8); g_want = malloc(g_cap * 4 + 4); g_res = malloc(g_cap * 4 + 4);
+    g_pend = malloc(g_cap * 4 + 4); g_needArr = calloc(g_cap + 1, 1); g_model = calloc(g_cap + 1, 4); g_treeFor = calloc(g_cap + 1, 4);
+    g_retry = calloc(g_cap + 1, sizeof *g_retry); g_partKeys = calloc(g_cap + 1, sizeof *g_partKeys);
+    free(g_vb); free(g_ib); g_vb = calloc(g_cap + 1, sizeof *g_vb); g_ib = calloc(g_cap + 1, sizeof *g_ib);
     g_tex = calloc(g_L.n_textures * g_L.n_lods + 1, sizeof *g_tex); g_texHave = calloc(g_L.n_textures * g_L.n_lods + 1, 1); g_texBad = calloc(g_L.n_textures * g_L.n_lods + 1, 1);
+    for (i = 0; i < (int)g_cap; i++) { g_want[i] = -1; g_res[i] = -1; g_pend[i] = -1; }
     for (i = 0; i < (int)g_L.n_chunks; i++) {
         float cxw = ((float)g_info[i].tile_x + 0.5f) * g_L.tile_size, cyw = ((float)g_info[i].tile_y + 0.5f) * g_L.tile_size;
         g_box[i * 4 + 0] = cxw + g_info[i].min[0]; g_box[i * 4 + 1] = cyw + g_info[i].min[1];
@@ -933,6 +945,30 @@ static int OpenInHelper(void) {
     return 1;
 }
 
+// Stream thread: a big landscape's tile was read by the helper for the first time. Its chunk infos are known now: the base chunks
+// (dense ones empty, they were split) and the pieces in new indices beyond the current count (up to g_cap, allocated at OPEN).
+// The new indices are written completely before the count grows, so the main thread never sees half of one.
+static void ApplyLayout(void) {
+    const C3hLayout* lay = (const C3hLayout*)g_cl.arena; const C3hLayoutEntry* e = (const C3hLayoutEntry*)(lay + 1);
+    uint32_t i, top = g_L.n_chunks, nNew = 0, nData = 0;
+    for (i = 0; i < lay->n; i++) {
+        uint32_t c = e[i].index; float cxw, cyw; int l;
+        if (c >= g_cap) continue;
+        g_info[c] = e[i].info;
+        cxw = ((float)e[i].info.tile_x + 0.5f) * g_L.tile_size; cyw = ((float)e[i].info.tile_y + 0.5f) * g_L.tile_size;
+        g_box[c * 4 + 0] = cxw + e[i].info.min[0]; g_box[c * 4 + 1] = cyw + e[i].info.min[1];
+        g_box[c * 4 + 2] = cxw + e[i].info.max[0]; g_box[c * 4 + 3] = cyw + e[i].info.max[1];
+        g_zb[c * 2 + 0] = e[i].info.min[2]; g_zb[c * 2 + 1] = e[i].info.max[2];
+        g_retry[c] = 0;
+        for (l = 0; l < C3H_MAX_LOD; l++) if (e[i].info.bytes[l]) { nData++; break; }
+        if (c >= top) { top = c + 1; nNew++; }
+    }
+    MemoryBarrier();
+    g_L.n_chunks = top; g_layouts++;
+    if (g_layouts <= 40 && lay->n) ALog("tile %d %d read by the helper: %u chunks with data (%u new pieces), %u chunks known now",
+                                        e[0].info.tile_x, e[0].info.tile_y, nData, nNew, top);
+}
+
 static volatile LONG g_streamBusy;       // the stream thread is in a round of work (FlightEnd waits for it)
 static DWORD WINAPI StreamThread(LPVOID unused) {
     (void)unused;
@@ -947,15 +983,21 @@ static DWORD WINAPI StreamThread(LPVOID unused) {
         FreeQueued();
         {   static DWORD lastCfg; if (GetTickCount() - lastCfg > 1000) { lastCfg = GetTickCount(); ConfigCheck(); } }
         for (c = 0; c < (int)g_L.n_chunks; c++) g_want[c] = WantLod(c, g_res[c]);
+        {   static DWORD lastStats; if (GetTickCount() - lastStats > 30000) {     // the helper's state, for the log
+                lastStats = GetTickCount();
+                if (C3h_Request(&g_cl, C3H_REQ_STATS, 0, 0, NULL, 5000) == 0) ALog("helper: %s; mod: %u chunks known, %u pending answers, %u layouts", g_cl.hd->resp_msg, g_L.n_chunks, g_pendingN, g_layouts); } }
         if (g_qn >= 3) continue;
-        for (c = 0; c < (int)g_L.n_chunks; c++) {                                 // nearest chunk whose LOD must change
-            double d;
-            int upgrade = g_want[c] == 0 && g_res[c] == 0 && g_needArr[c] && g_pend[c] != 0;   // LOD 0 again, with CPU arrays
-            if (!upgrade && (g_want[c] < 0 || g_want[c] == g_res[c] || g_pend[c] == g_want[c])) continue;
-            d = BoxDist(c, g_cx, g_cy, g_cz);
-            if (g_res[c] < 0 || upgrade) d *= 0.5;                                // missing chunks (and collision) before LOD changes
-            if (d < bestD) { bestD = d; best = c; bestLod = g_want[c]; }
-        }
+        {   DWORD now = GetTickCount(); double bestRaw = 0;
+            for (c = 0; c < (int)g_L.n_chunks; c++) {                             // nearest chunk whose LOD must change
+                double d, raw;
+                int upgrade = g_want[c] == 0 && g_res[c] == 0 && g_needArr[c] && g_pend[c] != 0;   // LOD 0 again, with CPU arrays
+                if (!upgrade && (g_want[c] < 0 || g_want[c] == g_res[c] || g_pend[c] == g_want[c])) continue;
+                if (g_retry[c] && (LONG)(now - g_retry[c]) < 0) continue;         // its tile is still being read by the helper
+                raw = d = BoxDist(c, g_cx, g_cy, g_cz);
+                if (g_res[c] < 0 || upgrade) d *= 0.5;                            // missing chunks (and collision) before LOD changes
+                if (d < bestD) { bestD = d; best = c; bestLod = g_want[c]; bestRaw = raw; }
+            }
+            g_cl.hd->req_arg[2] = (int)(bestRaw < 2e9 ? bestRaw : 2e9); }        // priority of the tile read in the helper
         if (best < 0) continue;
         {   Job* j = calloc(1, sizeof *j); int st; const C3hChunk* h; const C3hPart* p; uint32_t i; double t0 = Now();
             InterlockedOr(&g_stMask, 1); g_stNow = 1;
@@ -964,8 +1006,14 @@ static DWORD WINAPI StreamThread(LPVOID unused) {
                 double dx = g_gx < b[0] ? b[0] - g_gx : g_gx > b[2] ? g_gx - b[2] : 0, dy = g_gy < b[1] ? b[1] - g_gy : g_gy > b[3] ? g_gy - b[3] : 0;
                 j->arr = bestLod == 0 && dx * dx + dy * dy < 1000.0 * 1000.0; }
             st = C3h_Request(&g_cl, C3H_REQ_CHUNK, best, bestLod, NULL, 120000);   // big landscapes: the first chunk of a tile reads the tile
-            if (st == 1) {                                                         // nothing there (lazy tiles: known only now): never again
+            if (st == C3H_ST_EMPTY) {                                              // nothing there (lazy tiles: known only now): never again
                 memset(g_info[best].bytes, 0, sizeof g_info[best].bytes); g_pend[best] = -1; free(j); g_stNow = 0; g_emptyChunks++; continue;
+            }
+            if (st == C3H_ST_PENDING) {                                            // the helper reads its tile in the background
+                g_pend[best] = -1; g_retry[best] = GetTickCount() + 300; free(j); g_stNow = 0; g_pendingN++; continue;
+            }
+            if (st == C3H_ST_LAYOUT) {                                             // the tile was read: its chunks (some new), choose again
+                ApplyLayout(); g_pend[best] = -1; g_retry[best] = 0; free(j); g_stNow = 0; continue;
             }
             if (st != 0) { ALog("chunk %d lod %d: status %d %s", best, bestLod, st, g_cl.hd->resp_msg); g_pend[best] = -1; free(j); g_stNow = 0; if (st < -100) g_state = -1; continue; }
             j->size = g_cl.hd->resp_size; j->blob = BigAlloc(j->size); memcpy(j->blob, g_cl.arena, j->size); g_bytesIn += j->size;
@@ -1027,7 +1075,7 @@ static void FlightEndPre(void* address, DobbyRegisterContext* rc) {
     if (g_model && g_listPtr && AutoGen() && RD(AutoGen() + 4) == g_listPtr)
         for (c = 0; c < g_L.n_chunks; c++) if (g_model[c]) FreeModel((int)c);   // out of the game's list, borrowed textures cleared
     for (c = 0; g_model && c < g_L.n_chunks; c++) {                            // (list already gone: forget them, never touch them)
-        g_model[c] = 0; g_res[c] = -1; g_want[c] = -1; g_pend[c] = -1; g_needArr[c] = 0; g_treeFor[c] = 0;
+        g_model[c] = 0; g_res[c] = -1; g_want[c] = -1; g_pend[c] = -1; g_needArr[c] = 0; g_treeFor[c] = 0; free(g_partKeys[c]); g_partKeys[c] = NULL;
         if (g_vb[c]) ID3D11Buffer_Release(g_vb[c]);
         if (g_ib[c]) ID3D11Buffer_Release(g_ib[c]);
         g_vb[c] = g_ib[c] = NULL;
