@@ -111,8 +111,12 @@ to `postfx.log`. All commands are documented in [README_POSTFX.md - Remote contr
 minute for a whole city, longer the first time after a reboot when the disk is cold). The terrain and photo are there at once.
 Very large landscapes (more than 64 autogen tiles) are prepared tile by tile while you fly, nearest first, the first time each tile
 is needed (up to half a minute for a dense tile). The result is kept in `<Condor>\postfx\agcache\<landscape>\` so later flights
-start at once; on disk it takes about as much as the landscape's `Autogen\*.c3d` files (textures are not copied; Oahu: about
-23 GB once every tile was visited) and is made again by itself when the landscape changes. Delete the folder to free the space. The helper (64-bit) also keeps what it reads in its own
+start at once. It does not grow with everything you ever visited: the finest levels (L19/L20, about 90 % of it) are deleted for the
+area more than 30 km from where you fly, everything beyond 60 km; coming back, the area is prepared again. What remains is roughly
+the area around you (Oahu is small enough to be mostly within 30 km: about 12 GB after flying from Wheeler to the Waianae ridge). Caches of deleted landscapes are deleted at the next flight, and as a last resort the cache
+never takes more than 200 GB for all landscapes together and always leaves 20 GB free on the disk (all of it set in
+`agstream.txt`, see below). After a jump to a far place (`goto`, a new flight elsewhere) the buildings there take a while again.
+The helper (64-bit) also keeps what it reads in its own
 memory, as much as the machine can spare: it always leaves a reserve (a fifth of the RAM, at least 2.5 GB) for the game and Windows
 and gives memory back as soon as other programs need it.
 
@@ -130,6 +134,8 @@ the defaults back. Distances are metres from the camera.
 | `full`, `blob1`, `blob2` | 2000, 5000, 12000 | for landscapes made with the old compiler (no coarser levels): full detail, then simplified versions |
 | `budget` | 3 | milliseconds per frame the mod may spend on loading. Lower = smoother, buildings appear a bit slower |
 | `ahead` | 2000 | big landscapes: the helper prepares in its memory what will be needed when the camera is this much closer (0 = off) |
+| `cache_fine_km`, `cache_keep_km` | 30, 60 | big landscapes, cache files: the finest levels are deleted farther than this from the camera, everything farther than the second value (read at the start of a flight; never closer than `range` + 5 km) |
+| `cache_gb`, `cache_min_free_gb` | 200, 20 | last resort for the cache files: at most this much for all landscapes, at least this much free on the disk (least recently flown landscape first, then the farthest tiles) |
 | `enable` | 1 | 0 = Condor loads the 3D buildings itself as without the mod (needs a restart; big landscapes may then not fit in memory) |
 
 **`tune.txt` - the picture.** One `name value` per line; the names and their defaults are the `//@tune` lines at the top of

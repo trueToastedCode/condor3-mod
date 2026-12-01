@@ -118,9 +118,10 @@ static float g_levelDist[32];                                    // mode 2: expo
 static float g_blobs = 15000.0f;                                 // mode 2: generated levels only beyond this (tiles with a coarse real level)
 static float g_full = 2000.0f, g_blob1 = 5000.0f, g_blob2 = 12000.0f;   // mode 2, landscapes without detail sets
 static float g_ahead = 2000.0f;                                  // big landscapes: the helper loads what is wanted this much closer ahead (0 = off)
+static float g_cacheFineKm = 30, g_cacheKeepKm = 60, g_cacheGb = 200, g_cacheMinFreeGb = 20;   // read by the helper (kept here for the file)
 static int   g_cfgMarker;                                        // the file is our documented template
 static FILETIME g_cfgTime;
-#define CFG_MARKER "# agstream.txt v3"                         // a new version rewrites the file (keeping the values) with the new keys
+#define CFG_MARKER "# agstream.txt v4"                         // a new version rewrites the file (keeping the values) with the new keys
 static void ConfigPath(char* p, size_t n) { _snprintf(p, n, "%s\\postfx\\agstream.txt", g_gameDir); }
 static void LoadConfig(void) {
     char p[MAX_PATH], line[256]; FILE* f; WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -147,6 +148,10 @@ static void LoadConfig(void) {
         else if (!_stricmp(k, "range")) g_range = v;
         else if (!_stricmp(k, "budget")) g_budgetMs = v;
         else if (!_stricmp(k, "ahead")) g_ahead = v;
+        else if (!_stricmp(k, "cache_fine_km")) g_cacheFineKm = v;
+        else if (!_stricmp(k, "cache_keep_km")) g_cacheKeepKm = v;
+        else if (!_stricmp(k, "cache_gb")) g_cacheGb = v;
+        else if (!_stricmp(k, "cache_min_free_gb")) g_cacheMinFreeGb = v;
     }
     fclose(f);
 }
@@ -178,7 +183,13 @@ static void WriteConfigTemplate(void) {
                "budget %.1f        # milliseconds of streaming work per frame on the render thread (textures, 4 MB buffer pieces)\n"
                "ahead %.0f        # big landscapes: the helper loads into memory what will be wanted when the camera is this much closer (m, 0 = off)\n"
                "lodmode %d         # 2 = distances above, 1 = screen-space error ('tol' pixels), 0 = old fixed ranges r0 r1 r2\n"
-               "tol %.1f\n", g_budgetMs, g_ahead, g_lodMode, g_tolPx);
+               "tol %.1f\n\n", g_budgetMs, g_ahead, g_lodMode, g_tolPx);
+    fprintf(f, "# Cache files of big landscapes (<Condor>\\postfx\\agcache, used by c3helper.exe, read when a flight starts). The finest levels\n"
+               "# (L19, L20) are about 90 %% of it. While flying, they are deleted for the area farther than cache_fine_km from the camera, everything\n"
+               "# farther than cache_keep_km (both stay at least 5 km beyond 'range'); coming back, the area is prepared again. Last resorts:\n"
+               "cache_fine_km %.0f\ncache_keep_km %.0f\n"
+               "cache_gb %.0f          # at most this much for all landscapes together (the least recently flown landscape goes first)\n"
+               "cache_min_free_gb %.0f  # always leave this much free on the disk\n", g_cacheFineKm, g_cacheKeepKm, g_cacheGb, g_cacheMinFreeGb);
     fclose(f);
     LoadConfig();
 }
@@ -988,9 +999,9 @@ static int CmpAhead(const void* a, const void* b) { float x = ((const AheadItem*
 static unsigned g_aheadSent;
 static void SendAhead(void) {
     static AheadItem* it; static uint32_t itCap; uint32_t n = 0, c, k, m; C3hPrefetch* hdr; C3hPrefetchItem* out;
-    if (g_ahead <= 0 || !g_bigLs) return;                                      // (landscapes cut at OPEN: everything is in memory anyway)
+    if (!g_bigLs) return;                                                      // (landscapes cut at OPEN: everything is in memory anyway)
     if (itCap < g_L.n_chunks) { free(it); itCap = g_cap; it = malloc((size_t)itCap * sizeof *it + sizeof *it); }
-    for (c = 0; c < g_L.n_chunks; c++) {
+    for (c = 0; c < g_L.n_chunks && g_ahead > 0; c++) {                       // (ahead 0: only the camera, for the cache clean-up)
         int p = WantLodAt((int)c, g_res[c], g_ahead);
         if (p < 0 || p == g_res[c]) continue;
         it[n].d = (float)BoxDist((int)c, g_cx, g_cy, g_cz); it[n].c = c; it[n].l = p; n++;
@@ -1002,7 +1013,9 @@ static void SendAhead(void) {
     hdr = (C3hPrefetch*)g_cl.arena; out = (C3hPrefetchItem*)(hdr + 1);
     hdr->n = m;
     for (k = 0; k < m; k++) { out[k].chunk = it[k].c; out[k].lod = it[k].l; out[k].dist = it[k].d; }
-    if (C3h_Request(&g_cl, C3H_REQ_PREFETCH, 0, 0, NULL, 5000) == 0) g_aheadSent++;
+    g_cl.hd->req_arg[2] = (int)g_cz;                                           // camera and the radius we may want: the helper deletes
+    g_cl.hd->req_arg[3] = (int)(g_range + (g_ahead > 0 ? g_ahead : 0));        // cache files only farther away than that
+    if (C3h_Request(&g_cl, C3H_REQ_PREFETCH, (int)g_cx, (int)g_cy, NULL, 5000) == 0) g_aheadSent++;
 }
 
 static volatile LONG g_streamBusy;       // the stream thread is in a round of work (FlightEnd waits for it)

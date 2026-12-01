@@ -20,8 +20,14 @@ and docs/; the mod also takes the protocol `c3h_proto.h` and the client `c3h_cli
   background thread (low disk priority) the first time one of its chunks is wanted, nearest first; meanwhile it answers "pending"
   and the mod streams other chunks. Dense chunks are split like on small landscapes (max 20 MB); the pieces get chunk indices the mod
   learns from a "layout" answer (protocol v5/v6, `C3hLandscape.max_chunks`). Each cut tile goes to a cache file
-  `<game>/postfx/agcache/<landscape>/tXXXYYY.c3hc` (checked against the source files' size and time), so the next flight knows every
-  cached tile at OPEN. Texture ids: as many as there are texture files.
+  `<game>/postfx/agcache/<landscape>/tXXXYYY.c3hc` (chunk table, textures, coarse levels) and `tXXXYYY.fine` (L19 and finer, ~90 %
+  of the bytes), checked against the source files' size and time, so the next flight knows every cached tile at OPEN. The cache does
+  not grow without end: once a second the mod sends the camera position; fine files farther than `cache_fine_km` (30), both files
+  farther than `cache_keep_km` (60) are deleted (never within `range` + `ahead` + 5 km), and a tile that is wanted again is cut again
+  (the same chunks in the same slots; only the fine part when the coarse one is still there). At OPEN: caches of landscapes that are
+  gone, out-of-date and left-over files are deleted. Last resorts before writing: at most `cache_gb` (200) for all landscapes, at
+  least `cache_min_free_gb` (20) free (the least recently flown landscape goes first, then the tiles farthest from the camera).
+  Texture ids: as many as there are texture files.
 - Memory of the 64-bit helper: chunk answers (from the cache files) and texture files are kept as long as the machine can spare the
   memory (at most half the RAM; a fifth of the RAM, at least 2.5 GB, always stays available, the least recently used goes first).
   Once a second the mod sends the chunks it will want when the camera is `ahead` metres (default 2000) closer; the helper cuts their
