@@ -437,6 +437,7 @@ static int ReadProjection(PfxCamera* cam) {
 }
 
 static void FreezeFrame(void);
+static void DoAp(const char* line); static volatile int g_apOn, g_apReset = 1;   // autopilot (see "speed + autopilot")
 static void DoDump(const char* name);
 // ---- yaw string: translucent overlay layer ----------------------------------------------------------------
 // Avion.Panel.DrawYawstring (FUN_006face8) draws the yaw string after the cockpit depth clear with the engine's global
@@ -746,6 +747,9 @@ static void HudPre(void* address, DobbyRegisterContext* rc) {
 //   dump [NAME]             append "NAME x y z pitch roll yaw" to postfx\positions.txt (hotkey Ctrl+Shift+D)
 //   goto NAME | goto X Y Z [PITCH ROLL YAW]   absolute position (+ attitude); NAME = last line of that name in positions.txt
 //   move DX DY DZ           offset the glider position (metres, x west, y north, z up)
+//   speed KMH               set the indicated airspeed (direction through the air kept)
+//   ap on [KMH] | off | straight [HDG] | circle BANK | speed KMH   autopilot (stick: pitch holds speed, bank holds heading /
+//                           circle, + = right); hotkey Ctrl+Shift+A;  stick AIL ELE | stick off: fixed stick for tests
 //   wait MS                 pause the script
 #include <ctype.h>
 static HWND g_main = NULL;
@@ -928,10 +932,11 @@ static void DeriveFromState(uint32_t o) {           // what the game computes fr
     DelphiCall((uintptr_t)IdaAddrToRuntime(FN_MAT_INV), o + 0x60c, o + 0x5cc, 0);
     if (L) DelphiCall((uintptr_t)IdaAddrToRuntime(FN_LS_POS), L, o + 0x6c0, o + 0x6d8);
 }
+static void ApBeforePhysics(uint32_t o, int frozen);           // speed / autopilot (below)
 static void PhysicsHook(void) {
-    uint32_t o;
+    uint32_t o = GliderObj();
+    if (o) ApBeforePhysics(o, g_freeze);
     if (!g_freeze) { g_origPhysics(); return; }
-    o = GliderObj();
     if (o) DeriveFromState(o);
 }
 // current attitude from the matrix rows (degrees): yaw = compass heading of the nose, pitch = nose up, roll = right wing down
@@ -972,12 +977,16 @@ static void FreezeFrame(void) {
         int d = (GetAsyncKeyState('D') & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
         if (d && !prevD) DoDump(NULL);
         prevD = d; }
+    {   static int prevA;                                         // Ctrl+Shift+A: autopilot on (straight, current speed) / off
+        int d = (GetAsyncKeyState('A') & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
+        if (d && !prevA) DoAp(g_apOn ? "ap off" : "ap on");
+        prevA = d; }
     if (g_gotoPending) GotoApply();
     if (g_attPending) {
         uint32_t o = GliderObj(); float p, r, y;
         g_attPending = 0;
         if (!o) { RLog("att: no glider object"); return; }
-        AttApply(o, g_attSet[0], g_attSet[1], g_attSet[2]);
+        AttApply(o, g_attSet[0], g_attSet[1], g_attSet[2]); g_apReset = 1;
         AttGet((float*)(uintptr_t)(o + 0x5cc), &p, &r, &y);
         RLog("att: set pitch %.2f roll %.2f yaw %.2f%s", p, r, y, g_freeze ? "" : " (not frozen: physics continues from here)");
     }
@@ -990,6 +999,127 @@ static void DoAtt(const char* line) {
         AttGet((float*)(uintptr_t)(o + 0x5cc), &p, &r, &y);
         RLog("att: pitch %.2f roll %.2f yaw %.2f pos %.2f %.2f %.2f speed %.1f m/s frozen %d", p, r, y, pos[0], pos[1], pos[2],
              sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), g_freeze); }
+}
+
+// ---- speed + autopilot ------------------------------------------------------------------------------------------
+// Condor (RE): the forces of the physics step (0x7003D4, once per substep) read the cockpit stick object S = [[glider+0x9bc]+0x70]:
+// S+0x61c aileron, S+0x620 elevator (final values -1..1, the elevator including trim; made each frame from the raw axes S+0x614 /
+// S+0x618 by the stick update 0x70F4FC with the nonlinearity/ratio settings). After the step, Avion.ComputeCommands (0x6F8864)
+// copies them to glider+0x880 for the cockpit animation. The glider: +0x720 wind at the glider (world), +0x72c true airspeed,
+// +0x734 indicated airspeed (m/s, what the stick code and the ASI use), +0x6f0 velocity (world).
+// So the autopilot writes S+0x61c / S+0x620 right before the physics step (all substeps use them; the stick in the cockpit moves
+// with them). The next frame's stick update writes the real joystick again, so `ap off` hands back control at once. No rudder:
+// Condor's auto-rudder (if on) does that. Runs on the game thread inside the physics hook; cmd.txt only sets the targets.
+static volatile int   g_apMode;                                 // mode 0 = hold heading g_apHdg, 1 = constant bank g_apBank
+static volatile float g_apHdg, g_apBank, g_apKmh;               // targets: heading (deg), bank (deg, + = right), IAS (km/h)
+static volatile int   g_stickOn;                                // `stick` test mode (g_apReset: restart the controller state)
+static volatile float g_stickSet[2];                             // `stick AIL ELE`
+static volatile float g_speedSet = -1;                           // `speed KMH`, applied before the next physics step
+static float g_apIe, g_apIv, g_apPrevP, g_apPrevR, g_apPrevY, g_apOut[2], g_apRate[3]; static LARGE_INTEGER g_apT;
+static float g_apTurnRate;                                       // heading change (deg/s), smoothed, for the log
+// Bank here is + = right wing down = -(AttGet roll): flown with AttGet roll +30 the heading went DOWN at 10 deg/s (= a coordinated
+// 30 deg turn at 110 km/h), i.e. AttGet's + roll is a left bank (the world frame is mirrored). Heading = compass (checked against
+// the track). Measured stick effects: aileron +0.3 for 1.5 s = bank +14 deg (right), elevator +0.3 for 1.5 s = nose up 14 deg.
+#define AP_AIL_SIGN  1.0f
+#define AP_ELE_SIGN  1.0f
+static float Wrap180(float a) { while (a > 180) a -= 360; while (a < -180) a += 360; return a; }
+static float Clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+static float* StickObj(uint32_t o) {
+    uint32_t c = 0, s = 0;
+    if (!Rd32(o + 0x9bc, &c) || !c || !Rd32(c + 0x70, &s) || !s || IsBadWritePtr((void*)(uintptr_t)(s + 0x614), 0x10)) return NULL;
+    return (float*)(uintptr_t)(s + 0x614);                       // [0] raw ail, [1] raw ele, [2] aileron, [3] elevator
+}
+static float IasKmh(uint32_t o) { return *(float*)(uintptr_t)(o + 0x734) * 3.6f; }
+static void SpeedApply(uint32_t o) {                             // set the airspeed, keep the direction of flight relative to the air
+    float* v = (float*)(uintptr_t)(o + 0x6f0); const float* w = (const float*)(uintptr_t)(o + 0x720);
+    const float* m = (const float*)(uintptr_t)(o + 0x5cc);
+    float tas = *(float*)(uintptr_t)(o + 0x72c), ias = *(float*)(uintptr_t)(o + 0x734), rel[3], n, k, t, was = IasKmh(o); int i;
+    for (i = 0; i < 3; i++) rel[i] = v[i] - w[i];
+    n = sqrtf(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]);
+    k = (ias > 5 && tas > 5) ? tas / ias : 1.0f;                 // indicated -> true at this height
+    t = g_speedSet / 3.6f * k;
+    for (i = 0; i < 3; i++) v[i] = w[i] + (n > 1 ? rel[i] / n : m[i]) * t;
+    RLog("speed: %.0f -> %.0f km/h (indicated; true %.0f km/h)", was, g_speedSet, t * 3.6f);
+    g_speedSet = -1; g_apReset = 1;
+}
+static void ApBeforePhysics(uint32_t o, int frozen) {
+    float *st, p, r, y, dt, tp, e, ail, ele, bank, ias; LARGE_INTEGER now, fq; static DWORD lastLog;
+    if (g_speedSet > 0) SpeedApply(o);
+    if (frozen || (!g_apOn && !g_stickOn)) { g_apReset = 1; return; }
+    if (!(st = StickObj(o))) return;
+    if (g_stickOn) { st[2] = g_stickSet[0]; st[3] = g_stickSet[1]; return; }
+    QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
+    AttGet((float*)(uintptr_t)(o + 0x5cc), &p, &r, &y); r = -r;     // bank: + = right wing down
+    ias = IasKmh(o);
+    dt = (float)(now.QuadPart - g_apT.QuadPart) / (float)fq.QuadPart; g_apT = now;
+    if (g_apReset || dt <= 0 || dt > 0.5f) {                     // (re)start: take over smoothly from the current stick / attitude
+        g_apIe = st[3]; g_apIv = p; g_apRate[0] = g_apRate[1] = g_apRate[2] = 0; g_apTurnRate = 0;
+        g_apPrevP = p; g_apPrevR = r; g_apPrevY = y; g_apReset = 0; return;
+    }
+    if (dt < 1e-4f) return;
+    {   float a = Clampf(dt / 0.08f, 0, 1);                       // rates from the attitude, lightly smoothed
+        g_apRate[0] += (Wrap180(p - g_apPrevP) / dt - g_apRate[0]) * a;
+        g_apRate[1] += (Wrap180(r - g_apPrevR) / dt - g_apRate[1]) * a;
+        g_apTurnRate += (Wrap180(y - g_apPrevY) / dt - g_apTurnRate) * Clampf(dt / 1.0f, 0, 1);
+        g_apPrevP = p; g_apPrevR = r; g_apPrevY = y; }
+    // roll: bank target (heading hold: bank toward the heading, 1 deg per deg, at most 25), PD on bank
+    bank = g_apMode == 1 ? g_apBank : Clampf(Wrap180(g_apHdg - y) * 1.0f, -25, 25);
+    ail = AP_AIL_SIGN * (0.03f * (bank - r) - 0.012f * g_apRate[1]);
+    ail = Clampf(ail, -0.7f, 0.7f);
+    // speed -> pitch target: too fast = nose up. The integral finds the glide pitch for this speed and bank.
+    e = ias - g_apKmh;
+    g_apIv = Clampf(g_apIv + 0.06f * e * dt, -30, 15);
+    tp = Clampf(g_apIv + 0.3f * e, -35, 20);
+    // pitch: PID on the pitch angle; the integral is the elevator trim
+    g_apIe = Clampf(g_apIe + AP_ELE_SIGN * 0.04f * (tp - p) * dt, -0.9f, 0.9f);
+    ele = g_apIe + AP_ELE_SIGN * (0.06f * (tp - p) - 0.03f * g_apRate[0]);
+    ele = Clampf(ele, -0.9f, 0.9f);
+    st[2] = ail; st[3] = ele; g_apOut[0] = ail; g_apOut[1] = ele;
+    if (GetTickCount() - lastLog >= 2000) {
+        lastLog = GetTickCount();
+        RLog("ap: ias %.0f/%.0f km/h, pitch %.1f/%.1f, bank %.1f/%.1f, heading %.0f%s (turn %.1f deg/s), stick ail %.2f ele %.2f, alt %.0f m",
+             ias, g_apKmh, p, tp, r, bank, y, g_apMode == 0 ? "" : " (circling)", g_apTurnRate, ail, ele, *(double*)(uintptr_t)(o + 0x6e8));
+    }
+}
+// ap on [KMH] | off | straight [HDG] | circle BANK | speed KMH | (nothing: status);  stick AIL ELE | stick off;  speed KMH
+static void DoAp(const char* line) {
+    char c[16] = "", a[32] = ""; float v = 0; int n = sscanf(line, "%*s %15s %f", c, &v); uint32_t o = GliderObj();
+    float p = 0, r = 0, y = 0;
+    (void)a;
+    if (o) { AttGet((float*)(uintptr_t)(o + 0x5cc), &p, &r, &y); r = -r; }     // bank + = right
+    if (n < 1) {
+        RLog("ap: %s, %s, speed %.0f km/h; now ias %.0f km/h, pitch %.1f, bank %.1f, heading %.0f, stick %.2f %.2f",
+             g_apOn ? "on" : "off", g_apMode == 1 ? "circling" : "straight", g_apKmh, o ? IasKmh(o) : 0, p, r, y, g_apOut[0], g_apOut[1]);
+        return;
+    }
+    if (!_stricmp(c, "off")) { g_apOn = 0; RLog("ap: off (the stick is yours)"); return; }
+    if (!o) { RLog("ap: no glider object"); return; }
+    if (!_stricmp(c, "on")) {
+        g_apKmh = n >= 2 && v > 30 ? v : g_apOn ? g_apKmh : g_speedSet > 0 ? g_speedSet : IasKmh(o) > 50 ? IasKmh(o) : 100.0f;
+        if (!g_apOn) { g_apMode = 0; g_apHdg = y; }
+        g_apReset = 1; g_stickOn = 0; g_apOn = 1;
+    }
+    else if (!_stricmp(c, "straight") || !_stricmp(c, "heading")) { g_apMode = 0; g_apHdg = n >= 2 ? fmodf(v + 360.0f, 360.0f) : y; }
+    else if (!_stricmp(c, "circle")) { g_apMode = 1; g_apBank = Clampf(n >= 2 ? v : 30.0f, -60, 60); }
+    else if (!_stricmp(c, "speed")) { if (v > 30) g_apKmh = v; }
+    else { RLog("ap: usage ap on [KMH] | off | straight [HEADING] | circle BANK (+ right, - left) | speed KMH"); return; }
+    if (!g_apOn && _stricmp(c, "on")) {                           // e.g. `ap circle 30` while off: switch on, keep the current speed
+        if (_stricmp(c, "speed")) g_apKmh = g_speedSet > 0 ? g_speedSet : IasKmh(o) > 50 ? IasKmh(o) : 100.0f;
+        if (!_stricmp(c, "speed") || !_stricmp(c, "circle")) g_apHdg = y;
+        if (!_stricmp(c, "speed")) g_apMode = 0;
+        g_apReset = 1; g_stickOn = 0; g_apOn = 1;
+    }
+    RLog("ap: on, %s, speed %.0f km/h (now ias %.0f, pitch %.1f, bank %.1f, heading %.0f)",
+         g_apMode == 1 ? "circling" : "straight", g_apKmh, IasKmh(o), p, r, y);
+    if (g_apMode == 1) RLog("ap: circling with bank %.0f (%s)", g_apBank, g_apBank >= 0 ? "right" : "left");
+    else RLog("ap: holding heading %.0f", g_apHdg);
+}
+static void DoStick(const char* line) {
+    char c[16] = ""; float a = 0, e = 0;
+    if (sscanf(line, "%*s %15s", c) == 1 && !_stricmp(c, "off")) { g_stickOn = 0; RLog("stick: off"); return; }
+    if (sscanf(line, "%*s %f %f", &a, &e) != 2) { RLog("stick: usage stick AIL ELE (-1..1) | stick off"); return; }
+    g_stickSet[0] = Clampf(a, -1, 1); g_stickSet[1] = Clampf(e, -1, 1); g_apOn = 0; g_stickOn = 1;
+    RLog("stick: aileron %.2f elevator %.2f (held until stick off / ap on)", g_stickSet[0], g_stickSet[1]);
 }
 
 // dump [NAME]: append "NAME x y z pitch roll yaw" to <game>\postfx\positions.txt (same columns as a views file for viewshots.sh /
@@ -1057,6 +1187,7 @@ static void GotoApply(void) {                                   // main thread
     pos = (double*)(uintptr_t)(o + 0x6d8);
     pos[0] = g_gotoPos[0]; pos[1] = g_gotoPos[1]; pos[2] = g_gotoPos[2];
     if (g_gotoHasAtt) AttApply(o, g_gotoAtt[0], g_gotoAtt[1], g_gotoAtt[2]); else DeriveFromState(o);
+    g_apReset = 1;                                              // the autopilot starts over from the new attitude
     RLog("goto %s: pos %.2f %.2f %.2f%s", g_gotoName, pos[0], pos[1], pos[2], g_gotoHasAtt ? " + attitude" : "");
 }
 
@@ -1291,6 +1422,9 @@ static DWORD WINAPI RemoteThread(LPVOID unused) {
             else if (!_stricmp(c, "peek")) DoPeek(a, cnt > 0 && cnt != 1 ? cnt : 64);
             else if (!_stricmp(c, "freeze")) FreezeSet(!_stricmp(a, "on") ? 1 : !_stricmp(a, "off") ? 0 : !g_freeze);
             else if (!_stricmp(c, "att")) DoAtt(lines[i]);
+            else if (!_stricmp(c, "ap")) DoAp(lines[i]);
+            else if (!_stricmp(c, "stick")) DoStick(lines[i]);
+            else if (!_stricmp(c, "speed")) { float kmh = 0; sscanf(lines[i], "%*s %f", &kmh); if (kmh > 0 && kmh < 400) { g_speedSet = kmh; if (g_apOn) g_apKmh = kmh; } else RLog("speed: usage speed KMH (indicated airspeed)"); }
             else if (!_stricmp(c, "dump")) DoDump(a);
             else if (!_stricmp(c, "goto")) DoGoto(lines[i]);
             else if (!_stricmp(c, "move")) { double m[3] = {0, 0, 0}; sscanf(lines[i], "%*s %lf %lf %lf", &m[0], &m[1], &m[2]); DoMove(m[0], m[1], m[2]); }

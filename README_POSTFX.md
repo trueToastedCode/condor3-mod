@@ -29,7 +29,7 @@ Windows and under CrossOver, needs no network and no macOS accessibility permiss
   `scripts/autotest.sh cmd "freeze on" "att"` (writes the lines, waits until the game consumed them, then 1 s more).
 - **Line format:** `command [arg1] [arg2 ...]`, case-insensitive command names, numbers as plain decimals. Unknown commands are
   echoed and ignored. Lines are limited to 255 characters.
-- **Hotkeys** (no file needed): **Ctrl+Shift+F** = `freeze toggle`, **Ctrl+Shift+D** = `dump`. **F9** / **F8** / **F10** are the
+- **Hotkeys** (no file needed): **Ctrl+Shift+F** = `freeze toggle`, **Ctrl+Shift+D** = `dump`, **Ctrl+Shift+A** = autopilot on/off. **F9** / **F8** / **F10** are the
   effect toggle, shader reload and frame capture (see above).
 - **Coordinates:** world positions are Condor's landscape metres: **x counts west, y north, z = altitude** (above sea level).
   Angles are degrees.
@@ -75,6 +75,33 @@ of `postfx.hlsl`.
 `positions.txt` is a plain text file you can edit; `goto NAME` uses the first six numbers after the name. `tools/c3view.py` uses the
 camera columns (docs/C3VIEW.md), and `scripts/viewshots.sh <Condor>/postfx/positions.txt` visits every line and takes a screenshot.
 `goto` and `att` are best used frozen: a paused game may not redraw.
+
+**Glider: speed and autopilot** (for repeatable test flights, e.g. to look for stutters while flying over a city)
+
+| command | what it does |
+|---|---|
+| `speed KMH` | sets the indicated airspeed at once (the direction of flight through the air stays; works frozen too, e.g. right after `goto`). With the autopilot on, it also becomes its speed target |
+| `ap on [KMH]` | autopilot on: holds the current heading (wings level) and the speed KMH (default: the current speed). Same as **Ctrl+Shift+A** (toggles on/off) |
+| `ap off` | autopilot off: the stick is yours again at once |
+| `ap straight [HEADING]` | fly straight on HEADING (compass degrees; default: the current heading). Turns there with at most 25° bank |
+| `ap circle BANK` | circle with a constant bank: + = right, - = left (e.g. `ap circle 30`, `ap circle -45`; at most 60) |
+| `ap speed KMH` | new speed target |
+| `ap` | logs the state: targets, airspeed, pitch, bank, heading, stick |
+| `stick AIL ELE` / `stick off` | holds the stick at fixed positions (-1..1; aileron + = roll right, elevator + = nose up). For tests |
+
+The autopilot moves the stick (aileron and elevator), like a pilot would: the speed is held with the pitch (too fast = nose up), the
+heading or circle with the bank. The rudder is left to Condor's auto-rudder. Every 2 s it logs a line `ap: ias 110/110 km/h, pitch
+-2.1/-1.7, bank 30.5/30.0, heading 259 (circling) ...` (actual/target). Typical accuracy: speed ±3 km/h, bank ±4°, heading ±3°.
+`ap circle` and `ap straight` switch the autopilot on if it is off. Example test flight:
+
+    freeze on
+    goto oahu-wheeler
+    speed 110
+    ap on
+    freeze off
+
+The bank sign of the autopilot was checked by the turn (bank +30 turns right, the heading grows by about 10°/s at 110 km/h). Note
+that this is the opposite sign of the `roll` shown by `att` / `dump`.
 
 **Free camera** (detached from the glider; the engine camera is overwritten at the start of the scene pass)
 
