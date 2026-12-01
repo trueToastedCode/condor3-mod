@@ -117,9 +117,10 @@ static int   g_noGpu = 0;                                        // test switch:
 static float g_levelDist[32];                                    // mode 2: export level n used up to this distance (0 = derived)
 static float g_blobs = 15000.0f;                                 // mode 2: generated levels only beyond this (tiles with a coarse real level)
 static float g_full = 2000.0f, g_blob1 = 5000.0f, g_blob2 = 12000.0f;   // mode 2, landscapes without detail sets
+static float g_ahead = 2000.0f;                                  // big landscapes: the helper loads what is wanted this much closer ahead (0 = off)
 static int   g_cfgMarker;                                        // the file is our documented template
 static FILETIME g_cfgTime;
-#define CFG_MARKER "# agstream.txt v2"
+#define CFG_MARKER "# agstream.txt v3"                         // a new version rewrites the file (keeping the values) with the new keys
 static void ConfigPath(char* p, size_t n) { _snprintf(p, n, "%s\\postfx\\agstream.txt", g_gameDir); }
 static void LoadConfig(void) {
     char p[MAX_PATH], line[256]; FILE* f; WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -145,6 +146,7 @@ static void LoadConfig(void) {
         else if (!_stricmp(k, "tol")) g_tolPx = v;
         else if (!_stricmp(k, "range")) g_range = v;
         else if (!_stricmp(k, "budget")) g_budgetMs = v;
+        else if (!_stricmp(k, "ahead")) g_ahead = v;
     }
     fclose(f);
 }
@@ -174,8 +176,9 @@ static void WriteConfigTemplate(void) {
                "full %.0f\nblob1 %.0f\nblob2 %.0f\n\n", g_full, g_blob1, g_blob2);
     fprintf(f, "# Other\n"
                "budget %.1f        # milliseconds of streaming work per frame on the render thread (textures, 4 MB buffer pieces)\n"
+               "ahead %.0f        # big landscapes: the helper loads into memory what will be wanted when the camera is this much closer (m, 0 = off)\n"
                "lodmode %d         # 2 = distances above, 1 = screen-space error ('tol' pixels), 0 = old fixed ranges r0 r1 r2\n"
-               "tol %.1f\n", g_budgetMs, g_lodMode, g_tolPx);
+               "tol %.1f\n", g_budgetMs, g_ahead, g_lodMode, g_tolPx);
     fclose(f);
     LoadConfig();
 }
@@ -227,6 +230,8 @@ static volatile DWORD* g_retry;          // big landscapes: the helper is still 
 static uint32_t**    g_partKeys;         // main thread: per chunk model, the texture key of every part (NO_KEY = none)
 #define NO_KEY 0xffffffffu
 static unsigned g_pendingN, g_layouts;
+static unsigned g_slowStLog;             // stream-thread steps over 30 ms are logged (the first 200)
+static int g_bigLs;                      // the helper reads this landscape's tiles on demand (more chunk indices than known at OPEN)
 static double g_ioMs, g_cpuMs;
 
 static uint32_t World(void)  { uintptr_t p = RD(G(VAR_WORLD)); return Ok(p, 4) ? RD(p) : 0; }
@@ -554,6 +559,7 @@ static void BuildTrees(void) {             // stream thread
         }
     }
     g_treeMs += Now() - t0; g_treesBuilt++; g_stNow = 0;
+    if (Now() - t0 > 150 && g_slowStLog++ < 200) ALog("stream thread: collision trees of chunk %d took %.0f ms", c, Now() - t0);   // (30-110 ms is usual)
     EnterCriticalSection(&g_treeLock);
     if (RD(m + 0xe4)) g_treeFor[c] = m;
     g_treeBusy = -1;
@@ -585,6 +591,7 @@ static void FreeQueued(void) {                                   // stream threa
         InterlockedOr(&g_stMask, 16);
         DCall(G(FN_MODEL_FREEARR), m, 0, 0); DCall(G(FN_FREE), m, 0, 0);
         MemoryBarrier(); g_freeTail++; g_freeMs += Now() - t0; g_freedLater++;
+        if (Now() - t0 > 30 && g_slowStLog++ < 200) ALog("stream thread: freeing a model took %.0f ms", Now() - t0);
     }
 }
 static void FreeModel(int c) {
@@ -859,13 +866,14 @@ static double BoxDist(int c, double x, double y, double z) {
     if (z < zb[0]) dz = zb[0] - z; else if (z > zb[1]) dz = z - zb[1];
     return sqrt(dx * dx + dy * dy + dz * dz);
 }
-static int WantLod(int c, int cur) {
+// ahead > 0: the LOD the chunk would get with the camera that much closer (what the helper should have ready, see SendAhead)
+static int WantLodAt(int c, int cur, double ahead) {
     const C3hChunkInfo* in = &g_info[c]; const float* b = &g_box[c * 4]; double d; int l, best = -1;
     if (g_lodMode == 0) {                                                       // old: 2D distance from the glider, fixed ranges
         double dx = 0, dy = 0;
         if (g_gx < b[0]) dx = b[0] - g_gx; else if (g_gx > b[2]) dx = g_gx - b[2];
         if (g_gy < b[1]) dy = b[1] - g_gy; else if (g_gy > b[3]) dy = g_gy - b[3];
-        d = sqrt(dx * dx + dy * dy);
+        d = sqrt(dx * dx + dy * dy) - ahead; if (d < 0) d = 0;
         for (l = 0; l < (int)g_L.n_lods; l++) {
             float r = l < 3 ? g_r[l] : g_r[2];
             if (cur >= 0 && l == cur) r *= 1.1f;
@@ -874,7 +882,7 @@ static int WantLod(int c, int cur) {
         return -1;
     }
     if (in->bytes[0] && g_gx >= b[0] && g_gx < b[2] && g_gy >= b[1] && g_gy < b[3] && g_gz - g_zb[c * 2 + 1] < 300.0) return 0;
-    d = BoxDist(c, g_cx, g_cy, g_cz);
+    d = BoxDist(c, g_cx, g_cy, g_cz) - ahead; if (d < 0) d = 0;
     if (d > g_range * (cur >= 0 ? 1.05 : 1.0)) return -1;
     if (g_lodMode == 2) {                                                       // distance per kind of level
         int coarse = -1, last = -1, k = 0;
@@ -922,6 +930,7 @@ static int OpenInHelper(void) {
     free(g_info); free(g_box); free(g_zb); free((void*)g_want); free((void*)g_res); free((void*)g_pend); free((void*)g_needArr); free(g_model); free(g_tex); free((void*)g_texHave); free((void*)g_texBad); free(g_treeFor);
     free((void*)g_retry); if (g_partKeys) { for (i = 0; i < (int)g_cap; i++) free(g_partKeys[i]); free(g_partKeys); }
     g_cap = g_L.max_chunks > g_L.n_chunks ? g_L.max_chunks : g_L.n_chunks;   // big landscapes: room for the pieces of tiles split later
+    g_bigLs = g_L.max_chunks > g_L.n_chunks;
     g_info = calloc(g_cap + 1, sizeof *g_info); memcpy(g_info, g_cl.arena + sizeof g_L, g_L.n_chunks * sizeof *g_info);
     g_box = calloc(g_cap + 1, 16); g_zb = calloc(g_cap + 1, 8); g_want = malloc(g_cap * 4 + 4); g_res = malloc(g_cap * 4 + 4);
     g_pend = malloc(g_cap * 4 + 4); g_needArr = calloc(g_cap + 1, 1); g_model = calloc(g_cap + 1, 4); g_treeFor = calloc(g_cap + 1, 4);
@@ -969,6 +978,33 @@ static void ApplyLayout(void) {
                                         e[0].info.tile_x, e[0].info.tile_y, nData, nNew, top);
 }
 
+static int WantLod(int c, int cur) { return WantLodAt(c, cur, 0); }
+
+// Stream thread, about once a second on big landscapes: tells the helper which chunk LODs will be wanted when the camera comes
+// g_ahead metres closer (and the ones wanted now but not here yet), nearest first. The helper cuts the tiles they are in and loads
+// them (and their textures) into its memory in the background, so they are there when asked for, without waiting for the disk.
+typedef struct { float d; uint32_t c; int32_t l; } AheadItem;
+static int CmpAhead(const void* a, const void* b) { float x = ((const AheadItem*)a)->d, y = ((const AheadItem*)b)->d; return x < y ? -1 : x > y; }
+static unsigned g_aheadSent;
+static void SendAhead(void) {
+    static AheadItem* it; static uint32_t itCap; uint32_t n = 0, c, k, m; C3hPrefetch* hdr; C3hPrefetchItem* out;
+    if (g_ahead <= 0 || !g_bigLs) return;                                      // (landscapes cut at OPEN: everything is in memory anyway)
+    if (itCap < g_L.n_chunks) { free(it); itCap = g_cap; it = malloc((size_t)itCap * sizeof *it + sizeof *it); }
+    for (c = 0; c < g_L.n_chunks; c++) {
+        int p = WantLodAt((int)c, g_res[c], g_ahead);
+        if (p < 0 || p == g_res[c]) continue;
+        it[n].d = (float)BoxDist((int)c, g_cx, g_cy, g_cz); it[n].c = c; it[n].l = p; n++;
+        if (g_want[c] >= 0 && g_want[c] != p && g_want[c] != g_res[c]) { it[n].d = it[n - 1].d; it[n].c = c; it[n].l = g_want[c]; n++; }
+        if (n + 2 > itCap) break;
+    }
+    qsort(it, n, sizeof *it, CmpAhead);
+    m = n < C3H_MAX_PREFETCH ? n : C3H_MAX_PREFETCH;
+    hdr = (C3hPrefetch*)g_cl.arena; out = (C3hPrefetchItem*)(hdr + 1);
+    hdr->n = m;
+    for (k = 0; k < m; k++) { out[k].chunk = it[k].c; out[k].lod = it[k].l; out[k].dist = it[k].d; }
+    if (C3h_Request(&g_cl, C3H_REQ_PREFETCH, 0, 0, NULL, 5000) == 0) g_aheadSent++;
+}
+
 static volatile LONG g_streamBusy;       // the stream thread is in a round of work (FlightEnd waits for it)
 static DWORD WINAPI StreamThread(LPVOID unused) {
     (void)unused;
@@ -985,7 +1021,8 @@ static DWORD WINAPI StreamThread(LPVOID unused) {
         for (c = 0; c < (int)g_L.n_chunks; c++) g_want[c] = WantLod(c, g_res[c]);
         {   static DWORD lastStats; if (GetTickCount() - lastStats > 30000) {     // the helper's state, for the log
                 lastStats = GetTickCount();
-                if (C3h_Request(&g_cl, C3H_REQ_STATS, 0, 0, NULL, 5000) == 0) ALog("helper: %s; mod: %u chunks known, %u pending answers, %u layouts", g_cl.hd->resp_msg, g_L.n_chunks, g_pendingN, g_layouts); } }
+                if (C3h_Request(&g_cl, C3H_REQ_STATS, 0, 0, NULL, 5000) == 0) ALog("helper: %s; mod: %u chunks known, %u pending answers, %u layouts, %u look-ahead lists", g_cl.hd->resp_msg, g_L.n_chunks, g_pendingN, g_layouts, g_aheadSent); } }
+        {   static DWORD lastAhead; if (GetTickCount() - lastAhead > 1000) { lastAhead = GetTickCount(); SendAhead(); } }
         if (g_qn >= 3) continue;
         {   DWORD now = GetTickCount(); double bestRaw = 0;
             for (c = 0; c < (int)g_L.n_chunks; c++) {                             // nearest chunk whose LOD must change
@@ -1040,6 +1077,7 @@ static DWORD WINAPI StreamThread(LPVOID unused) {
             g_ioMs += Now() - t0; t0 = Now(); InterlockedOr(&g_stMask, 2); g_stNow = 2;
             j->model = BuildModelCpu(j);                                           // game objects + bounds, off the main thread
             g_cpuMs += Now() - t0; g_stNow = 0;
+            if (Now() - t0 > 30 && g_slowStLog++ < 200) ALog("stream thread: building chunk %d lod %d (%u KB) took %.0f ms", best, bestLod, j->size >> 10, Now() - t0);
             if (!j->model) { g_pend[best] = -1; JobFree(j); continue; }
             EnterCriticalSection(&g_qlock);
             if (g_qtail) g_qtail->next = j; else g_qhead = j;

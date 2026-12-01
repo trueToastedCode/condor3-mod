@@ -64,7 +64,8 @@ own. Shaders from an earlier install stay in place until you uninstall.
 
 **Update:** install the new package over the old one the same way.
 **Uninstall:** `scripts\postfx.bat uninstall "C:\Condor3"` / `scripts/postfx.sh uninstall ~/Condor3`. This puts the original
-`d3dx.dll` back and removes `postfx`, `Effects\fx` and `c3helper.exe` (your settings in `postfx` are deleted too).
+`d3dx.dll` back and removes `postfx`, `Effects\fx` and `c3helper.exe` (your settings in `postfx` are deleted too, and so is the
+autogen cache `postfx\agcache`).
 
 ## Compiling from source (Windows)
 1. Install WSL (Windows Subsystem for Linux, e.g. with Ubuntu) and Docker Desktop (with its WSL integration turned on).
@@ -108,6 +109,12 @@ to `postfx.log`. All commands are documented in [README_POSTFX.md - Remote contr
 
 **Large landscapes:** the 3D buildings appear a little after the flight starts (the helper reads the landscape first: about half a
 minute for a whole city, longer the first time after a reboot when the disk is cold). The terrain and photo are there at once.
+Very large landscapes (more than 64 autogen tiles) are prepared tile by tile while you fly, nearest first, the first time each tile
+is needed (up to half a minute for a dense tile). The result is kept in `<Condor>\postfx\agcache\<landscape>\` so later flights
+start at once; on disk it takes about as much as the landscape's `Autogen\*.c3d` files (textures are not copied; Oahu: about
+23 GB once every tile was visited) and is made again by itself when the landscape changes. Delete the folder to free the space. The helper (64-bit) also keeps what it reads in its own
+memory, as much as the machine can spare: it always leaves a reserve (a fifth of the RAM, at least 2.5 GB) for the game and Windows
+and gives memory back as soon as other programs need it.
 
 ## Settings (all in `<Condor>\postfx\`, all of them can be edited while the game runs)
 
@@ -122,6 +129,7 @@ the defaults back. Distances are metres from the camera.
 | `blobs` | 15000 | simplified "blob" versions are only used beyond this distance (where real coarser data exists) |
 | `full`, `blob1`, `blob2` | 2000, 5000, 12000 | for landscapes made with the old compiler (no coarser levels): full detail, then simplified versions |
 | `budget` | 3 | milliseconds per frame the mod may spend on loading. Lower = smoother, buildings appear a bit slower |
+| `ahead` | 2000 | big landscapes: the helper prepares in its memory what will be needed when the camera is this much closer (0 = off) |
 | `enable` | 1 | 0 = Condor loads the 3D buildings itself as without the mod (needs a restart; big landscapes may then not fit in memory) |
 
 **`tune.txt` - the picture.** One `name value` per line; the names and their defaults are the `//@tune` lines at the top of

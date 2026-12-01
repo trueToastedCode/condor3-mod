@@ -16,6 +16,18 @@ and docs/; the mod also takes the protocol `c3h_proto.h` and the client `c3h_cli
   does, the collision trees only for LOD 0 chunks within 500 m of the glider (also on the stream thread), and models are destroyed
   there too. The main thread (`AgStream_FrameTick`, HUD hook) only uploads textures and 4 MB buffer pieces and hooks models into the
   game's list, within a time budget per frame (`budget`, 3 ms). Slow frames are logged with their cause in agstream.log.
+- Big landscapes (more than 64 autogen tiles, e.g. Oahu: 69 tiles, 22.7 GB of C3D, 12353 textures): the helper cuts a tile in a
+  background thread (low disk priority) the first time one of its chunks is wanted, nearest first; meanwhile it answers "pending"
+  and the mod streams other chunks. Dense chunks are split like on small landscapes (max 20 MB); the pieces get chunk indices the mod
+  learns from a "layout" answer (protocol v5/v6, `C3hLandscape.max_chunks`). Each cut tile goes to a cache file
+  `<game>/postfx/agcache/<landscape>/tXXXYYY.c3hc` (checked against the source files' size and time), so the next flight knows every
+  cached tile at OPEN. Texture ids: as many as there are texture files.
+- Memory of the 64-bit helper: chunk answers (from the cache files) and texture files are kept as long as the machine can spare the
+  memory (at most half the RAM; a fifth of the RAM, at least 2.5 GB, always stays available, the least recently used goes first).
+  Once a second the mod sends the chunks it will want when the camera is `ahead` metres (default 2000) closer; the helper cuts their
+  tiles and loads them and their textures into its memory before they are asked for.
+- Measured on Oahu (Windows, HDD, i5-7500, 16 GB): first visit of a dense tile 8-28 s in the background, no chunk dropped any more
+  (was up to 219 MB and dropped), 3 minutes of "flight" (60 m/s) with 17 frames over 30 ms of ~10800, one caused by streaming.
 - Without `c3helper.exe` next to Condor.exe (or with `enable 0` in `<game>/postfx/agstream.txt`) the game behaves as before.
 - Install: `scripts/build_docker.sh` builds `build/d3dx.dll` and `build/c3helper.exe` (fetches the submodule if needed), then `scripts/postfx.sh install`
   / `scripts\postfx.bat install "C:\Condor3"` copies it next to Condor.exe.
