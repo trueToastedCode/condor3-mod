@@ -102,9 +102,10 @@ If something does not work, ask Claude (or another AI assistant) with the error 
 | F10 | capture a frame (for debugging) |
 | Ctrl+Shift+F | freeze the glider in place (look around, take screenshots); again to continue flying |
 | Ctrl+Shift+D | save the current position into `<Condor>\postfx\positions.txt` |
+| Ctrl+Shift+A | simple autopilot on/off: holds the current heading (wings level) and speed |
 
-**Remote control:** the mod can also be driven by text commands (freeze the glider, jump to saved spots, free camera, effect on/off,
-statistics), for example for exact comparison screenshots or automated tests: write them into `<Condor>\postfx\cmd.txt`, results go
+**Remote control:** the mod can also be driven by text commands (freeze the glider, jump to saved spots, set the speed, a simple
+autopilot that flies straight or circles at a set speed, free camera, effect on/off, statistics), for example for exact comparison screenshots or automated tests: write them into `<Condor>\postfx\cmd.txt`, results go
 to `postfx.log`. All commands are documented in [README_POSTFX.md - Remote control](README_POSTFX.md#remote-control).
 
 **Large landscapes:** the 3D buildings appear a little after the flight starts (the helper reads the landscape first: about half a

@@ -176,6 +176,17 @@ Back to a saved spot later (`goto` restores position and attitude in one step):
     freeze on
     goto overview
 
+A test flight that repeats exactly: start at a saved spot at 110 km/h, fly straight for a while, then circle right with 30° bank
+(the `ap:` lines in `postfx.log` show speed, bank and heading every 2 s; `ap off` or Ctrl+Shift+A hands back the stick):
+
+    freeze on
+    goto overview
+    speed 110
+    ap on
+    freeze off
+    wait 30000
+    ap circle 30
+
 A/B comparison of the effect at the same frozen frame (screenshots taken between the two files):
 
     post off
