@@ -119,9 +119,10 @@ static float g_blobs = 15000.0f;                                 // mode 2: gene
 static float g_full = 2000.0f, g_blob1 = 5000.0f, g_blob2 = 12000.0f;   // mode 2, landscapes without detail sets
 static float g_ahead = 2000.0f;                                  // big landscapes: the helper loads what is wanted this much closer ahead (0 = off)
 static float g_cacheFineKm = 30, g_cacheKeepKm = 60, g_cacheGb = 200, g_cacheMinFreeGb = 20;   // read by the helper (kept here for the file)
+static char  g_cacheDirCfg[MAX_PATH];                            // cache_dir (read by the helper; empty = <Condor>\postfx)
 static int   g_cfgMarker;                                        // the file is our documented template
 static FILETIME g_cfgTime;
-#define CFG_MARKER "# agstream.txt v4"                         // a new version rewrites the file (keeping the values) with the new keys
+#define CFG_MARKER "# agstream.txt v5"                         // a new version rewrites the file (keeping the values) with the new keys
 static void ConfigPath(char* p, size_t n) { _snprintf(p, n, "%s\\postfx\\agstream.txt", g_gameDir); }
 static void LoadConfig(void) {
     char p[MAX_PATH], line[256]; FILE* f; WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -130,9 +131,21 @@ static void LoadConfig(void) {
     f = fopen(p, "r");
     g_cfgMarker = 0;
     if (!f) return;
+    g_cacheDirCfg[0] = 0;
     while (fgets(line, sizeof line, f)) {
         char k[32]; float v;
         if (!strncmp(line, CFG_MARKER, strlen(CFG_MARKER))) g_cfgMarker = 1;
+        if (!_strnicmp(line, "cache_dir", 9) && (line[9] == ' ' || line[9] == '\t' || line[9] == '\r' || line[9] == '\n' || !line[9])) {
+            char* s = line + 9; char* h; size_t n;                // a path: the rest of the line without a "# comment" (as the helper reads it)
+            while (*s == ' ' || *s == '\t') s++;
+            if (*s == '#') *s = 0;
+            if ((h = strstr(s, " #")) != NULL) *h = 0;
+            if ((h = strstr(s, "\t#")) != NULL) *h = 0;
+            s[strcspn(s, "\r\n")] = 0;
+            n = strlen(s); while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = 0;
+            strncpy(g_cacheDirCfg, s, sizeof g_cacheDirCfg - 1);
+            continue;
+        }
         if (line[0] == '#' || sscanf(line, "%31s %f", k, &v) != 2) continue;
         if (!_stricmp(k, "enable")) g_enable = (int)v;
         else if ((k[0] == 'L' || k[0] == 'l') && k[1] >= '0' && k[1] <= '9' && atoi(k + 1) < 32) g_levelDist[atoi(k + 1)] = v;
@@ -184,12 +197,14 @@ static void WriteConfigTemplate(void) {
                "ahead %.0f        # big landscapes: the helper loads into memory what will be wanted when the camera is this much closer (m, 0 = off)\n"
                "lodmode %d         # 2 = distances above, 1 = screen-space error ('tol' pixels), 0 = old fixed ranges r0 r1 r2\n"
                "tol %.1f\n\n", g_budgetMs, g_ahead, g_lodMode, g_tolPx);
-    fprintf(f, "# Cache files of big landscapes (<Condor>\\postfx\\agcache, used by c3helper.exe, read when a flight starts). The finest levels\n"
+    fprintf(f, "# Cache files of big landscapes (in an \"agcache\" folder, by c3helper.exe; these lines are read when a flight starts). The finest levels\n"
                "# (L19, L20) are about 90 %% of it. While flying, they are deleted for the area farther than cache_fine_km from the camera, everything\n"
                "# farther than cache_keep_km (both stay at least 5 km beyond 'range'); coming back, the area is prepared again. Last resorts:\n"
+               "cache_dir %s          # empty = <Condor>\\postfx; else a folder, e.g. on a fast SSD (cache_dir E:\\CondorCache): the cache goes\n"
+               "                      # into its own folder \"agcache\" in it. Changing it deletes the cache at the old place\n"
                "cache_fine_km %.0f\ncache_keep_km %.0f\n"
                "cache_gb %.0f          # at most this much for all landscapes together (the least recently flown landscape goes first)\n"
-               "cache_min_free_gb %.0f  # always leave this much free on the disk\n", g_cacheFineKm, g_cacheKeepKm, g_cacheGb, g_cacheMinFreeGb);
+               "cache_min_free_gb %.0f  # always leave this much free on the disk\n", g_cacheDirCfg, g_cacheFineKm, g_cacheKeepKm, g_cacheGb, g_cacheMinFreeGb);
     fclose(f);
     LoadConfig();
 }

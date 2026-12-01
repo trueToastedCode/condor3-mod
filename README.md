@@ -65,7 +65,7 @@ own. Shaders from an earlier install stay in place until you uninstall.
 **Update:** install the new package over the old one the same way.
 **Uninstall:** `scripts\postfx.bat uninstall "C:\Condor3"` / `scripts/postfx.sh uninstall ~/Condor3`. This puts the original
 `d3dx.dll` back and removes `postfx`, `Effects\fx` and `c3helper.exe` (your settings in `postfx` are deleted too, and so is the
-autogen cache `postfx\agcache`).
+autogen cache, also when it is elsewhere through `cache_dir`; on the Mac a `cache_dir` folder has to be deleted by hand).
 
 ## Compiling from source (Windows)
 1. Install WSL (Windows Subsystem for Linux, e.g. with Ubuntu) and Docker Desktop (with its WSL integration turned on).
@@ -110,8 +110,8 @@ to `postfx.log`. All commands are documented in [README_POSTFX.md - Remote contr
 **Large landscapes:** the 3D buildings appear a little after the flight starts (the helper reads the landscape first: about half a
 minute for a whole city, longer the first time after a reboot when the disk is cold). The terrain and photo are there at once.
 Very large landscapes (more than 64 autogen tiles) are prepared tile by tile while you fly, nearest first, the first time each tile
-is needed (up to half a minute for a dense tile). The result is kept in `<Condor>\postfx\agcache\<landscape>\` so later flights
-start at once. It does not grow with everything you ever visited: the finest levels (L19/L20, about 90 % of it) are deleted for the
+is needed (up to half a minute for a dense tile). The result is kept in `<Condor>\postfx\agcache\<landscape>\` (or, with `cache_dir`
+in `agstream.txt`, in a folder of your choice, e.g. on an SSD) so later flights start at once. It does not grow with everything you ever visited: the finest levels (L19/L20, about 90 % of it) are deleted for the
 area more than 30 km from where you fly, everything beyond 60 km; coming back, the area is prepared again. What remains is roughly
 the area around you (Oahu is small enough to be mostly within 30 km: about 12 GB after flying from Wheeler to the Waianae ridge). Caches of deleted landscapes are deleted at the next flight, and as a last resort the cache
 never takes more than 200 GB for all landscapes together and always leaves 20 GB free on the disk (all of it set in
@@ -134,6 +134,7 @@ the defaults back. Distances are metres from the camera.
 | `full`, `blob1`, `blob2` | 2000, 5000, 12000 | for landscapes made with the old compiler (no coarser levels): full detail, then simplified versions |
 | `budget` | 3 | milliseconds per frame the mod may spend on loading. Lower = smoother, buildings appear a bit slower |
 | `ahead` | 2000 | big landscapes: the helper prepares in its memory what will be needed when the camera is this much closer (0 = off) |
+| `cache_dir` | (empty) | where the cache files of big landscapes go: empty = `<Condor>\postfx`, else a folder (e.g. on a fast SSD when Condor is on a hard disk); an own folder `agcache` is made in it, nothing else there is touched. Changing it deletes the cache at the old place (it is made again as you fly) |
 | `cache_fine_km`, `cache_keep_km` | 30, 60 | big landscapes, cache files: the finest levels are deleted farther than this from the camera, everything farther than the second value (read at the start of a flight; never closer than `range` + 5 km) |
 | `cache_gb`, `cache_min_free_gb` | 200, 20 | last resort for the cache files: at most this much for all landscapes, at least this much free on the disk (least recently flown landscape first, then the farthest tiles) |
 | `enable` | 1 | 0 = Condor loads the 3D buildings itself as without the mod (needs a restart; big landscapes may then not fit in memory) |

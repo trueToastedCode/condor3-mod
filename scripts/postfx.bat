@@ -128,6 +128,10 @@ if exist "%REAL%" (
   echo Warning: real_d3dx.dll not found - d3dx.dll was left unchanged.
 )
 if exist "%OLDBAK%" del /q "%OLDBAK%"
+rem the autogen cache may be in another folder (cache_dir in agstream.txt): its "agcache" folder is named in agcache_location.txt
+set "AGLOC="
+if exist "%GAME%\postfx\agcache_location.txt" set /p AGLOC=<"%GAME%\postfx\agcache_location.txt"
+if defined AGLOC if /i "%AGLOC:~-8%"=="\agcache" if exist "%AGLOC%\" rmdir /s /q "%AGLOC%"
 if exist "%GAME%\postfx" rmdir /s /q "%GAME%\postfx"
 rem the game's own .fxc shaders are never modified; the mod only adds Effects\fx
 if exist "%GAME%\Effects\fx" rmdir /s /q "%GAME%\Effects\fx"
