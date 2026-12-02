@@ -153,10 +153,11 @@ static int   g_texSkip[C3H_MAX_LOD] = { 0, 1, 2, 2 };            // texmipN: fin
 // created with the highest eviction priority (trimmed last). Key `evict`: 0 = normal, 1 = high, 2 = maximum (default).
 static UINT  g_evictPrio = 0xC8000000u;                          // DXGI_RESOURCE_PRIORITY_MAXIMUM
 static float g_cacheFineKm = 30, g_cacheKeepKm = 60, g_cacheGb = 200, g_cacheMinFreeGb = 20;   // read by the helper (kept here for the file)
+static float g_memKeepGb = 4, g_memMaxGb = 0;                    // read by the helper (kept here for the file)
 static char  g_cacheDirCfg[MAX_PATH];                            // cache_dir (read by the helper; empty = <Condor>\postfx)
 static int   g_cfgMarker;                                        // the file is our documented template
 static FILETIME g_cfgTime;
-#define CFG_MARKER "# agstream.txt v6"                         // a new version rewrites the file (keeping the values) with the new keys
+#define CFG_MARKER "# agstream.txt v7"                         // a new version rewrites the file (keeping the values) with the new keys
 static void ConfigPath(char* p, size_t n) { _snprintf(p, n, "%s\\postfx\\agstream.txt", g_gameDir); }
 static void LoadConfig(void) {
     char p[MAX_PATH], line[256]; FILE* f; WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -201,6 +202,8 @@ static void LoadConfig(void) {
         else if (!_stricmp(k, "cache_keep_km")) g_cacheKeepKm = v;
         else if (!_stricmp(k, "cache_gb")) g_cacheGb = v;
         else if (!_stricmp(k, "cache_min_free_gb")) g_cacheMinFreeGb = v;
+        else if (!_stricmp(k, "mem_keep_gb")) g_memKeepGb = v;
+        else if (!_stricmp(k, "mem_max_gb")) g_memMaxGb = v;
     }
     fclose(f);
 }
@@ -243,7 +246,13 @@ static void WriteConfigTemplate(void) {
                "                      # into its own folder \"agcache\" in it. Changing it deletes the cache at the old place\n"
                "cache_fine_km %.0f\ncache_keep_km %.0f\n"
                "cache_gb %.0f          # at most this much for all landscapes together (the least recently flown landscape goes first)\n"
-               "cache_min_free_gb %.0f  # always leave this much free on the disk\n", g_cacheDirCfg, g_cacheFineKm, g_cacheKeepKm, g_cacheGb, g_cacheMinFreeGb);
+               "cache_min_free_gb %.0f  # always leave this much free on the disk\n\n", g_cacheDirCfg, g_cacheFineKm, g_cacheKeepKm, g_cacheGb, g_cacheMinFreeGb);
+    fprintf(f, "# Memory of c3helper.exe (64-bit): it keeps the buildings it has read in its memory, so they need not be read again (read when a\n"
+               "# flight starts). It grows only while more than mem_keep_gb stays available for the game, Windows and other programs, and gives\n"
+               "# memory back when it drops below. Windows keeps the game's own files from the disk (terrain, models) in that available part too:\n"
+               "# higher = smaller helper, more of them cached.\n"
+               "mem_keep_gb %g         # GB that always stay available\n"
+               "mem_max_gb %g          # GB the helper holds at most (0 = no cap of its own)\n", g_memKeepGb, g_memMaxGb);
     fclose(f);
     LoadConfig();
 }

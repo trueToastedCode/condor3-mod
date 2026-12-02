@@ -118,8 +118,9 @@ the area around you (Oahu is small enough to be mostly within 30 km: about 12 GB
 never takes more than 200 GB for all landscapes together and always leaves 20 GB free on the disk (all of it set in
 `agstream.txt`, see below). After a jump to a far place (`goto`, a new flight elsewhere) the buildings there take a while again.
 The helper (64-bit) also keeps what it reads in its own
-memory, as much as the machine can spare: it always leaves a reserve (a fifth of the RAM, at least 2.5 GB) for the game and Windows
-and gives memory back as soon as other programs need it.
+memory, as much as the machine can spare: it grows only while more than `mem_keep_gb` (default 4 GB) stays available for the game,
+Windows and other programs (Windows' file cache lives in that part too), and gives memory back as soon as it drops below.
+`mem_max_gb` can cap it in addition (default: no cap).
 
 **Smooth turns:** a city in 3D takes a lot of GPU memory. When a process gets close to what Windows grants it (and other programs
 like a browser also use the graphics card), Windows moves what was not drawn for a while out of GPU memory, everything behind
@@ -160,6 +161,8 @@ the defaults back. Distances are metres from the camera.
 | `cache_dir` | (empty) | where the cache files of big landscapes go: empty = `<Condor>\postfx`, else a folder (e.g. on a fast SSD when Condor is on a hard disk); an own folder `agcache` is made in it, nothing else there is touched. Changing it deletes the cache at the old place (it is made again as you fly) |
 | `cache_fine_km`, `cache_keep_km` | 30, 60 | big landscapes, cache files: the finest levels are deleted farther than this from the camera, everything farther than the second value (read at the start of a flight; never closer than `range` + 5 km) |
 | `cache_gb`, `cache_min_free_gb` | 200, 20 | last resort for the cache files: at most this much for all landscapes, at least this much free on the disk (least recently flown landscape first, then the farthest tiles) |
+| `mem_keep_gb` | 4 | the helper keeps buildings in its memory only while more than this much (GB) stays available for the game, Windows and other programs; Windows' file cache (the game's terrain and model files from the disk) also lives there. Higher = smaller helper, more file cache. Read when a flight starts |
+| `mem_max_gb` | 0 | at most this much (GB) in the helper's memory; 0 = no cap of its own (only `mem_keep_gb` limits it). Read when a flight starts |
 | `texmip1`, `texmip2`, `texmip3` | 1, 2, 2 | textures of farther buildings (coarser levels) are loaded without their N finest mip levels: 1 = a quarter of the GPU memory, 2 = a sixteenth; at that distance they look the same. 0 = full size (more GPU memory, see below) |
 | `evict` | 2 | how strongly Windows should keep the buildings in GPU memory: 2 = maximum (default), 1 = high, 0 = normal |
 | `enable` | 1 | 0 = Condor loads the 3D buildings itself as without the mod (needs a restart; big landscapes may then not fit in memory) |
