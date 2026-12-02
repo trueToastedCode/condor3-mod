@@ -26,6 +26,8 @@
 
 #include <d3d11.h>
 #include <dxgi1_4.h>
+#define PSAPI_VERSION 2                 // K32GetProcessMemoryInfo from kernel32 (no psapi.lib)
+#include <psapi.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -51,7 +53,8 @@ static int      g_enabled = 1;
 static int      g_dead = 0;           // gave up (fatal problem)
 static int      g_fails = 0;
 static char     g_dir[MAX_PATH];      // <exedir>\postfx
-static unsigned g_frames = 0;
+static unsigned g_frames = 0, g_hudTicks = 0;
+static volatile DWORD g_renderTid;    // the game's render / main thread (set by the HUD hook)
 static FILE*    g_logf = NULL;
 
 // ---- world depth capture -------------------------------------------------------------------------------
@@ -150,32 +153,53 @@ static void VramLine(char* s, size_t n) {                     // GPU memory in u
 // update or scene took > 25 ms logs its most frequent places: "exe XXXXXX" (in Condor.exe, IDA address), or "dll+offset <- exe
 // XXXXXX" (in a DLL, called from Condor.exe there).
 #define PROF_MAX 512
-static volatile DWORD g_profTid; static HANDLE g_profThread; static volatile int g_inPresent;
-static struct { uintptr_t eip, ret; int phase; } g_prof[PROF_MAX]; static volatile LONG g_profN;
-static uintptr_t g_exeLo, g_exeHi;
+static volatile DWORD g_profTid; static HANDLE g_profThread; static volatile int g_inPresent, g_profRf, g_profOff;
+#define PROF_CHAIN 10
+static struct { uintptr_t eip, ret; int phase, nc; uintptr_t chain[PROF_CHAIN]; } g_prof[PROF_MAX]; static volatile LONG g_profN;
+static uintptr_t g_exeLo, g_exeHi, g_profStackTop;
+#define PROF_STACK 4096                                         // bytes of the render thread's stack copied per sample
+static int IsExeRet(uintptr_t v) { return v >= g_exeLo + 0x1000 && v < g_exeHi; }
 static DWORD WINAPI ProfThread(LPVOID unused) {
+    // The render thread is suspended only for GetThreadContext and a memcpy of the top of its stack (the sampler runs at time
+    // critical priority, so it is not preempted meanwhile: a suspended render thread waiting a whole scheduler quantum for the
+    // sampler would itself look like a stall). The stack copy is analysed after ResumeThread.
+    static uintptr_t stk[PROF_STACK / 4];
     CONTEXT cx; (void)unused;
     timeBeginPeriod(1);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     for (;;) {
-        int ph;
+        int ph, n = 0, k, ok;
+        uintptr_t esp, ret = 0, bp;
         Sleep(1);
-        if (!g_diag) { Sleep(200); continue; }
+        if (!g_diag || g_profOff) { Sleep(200); continue; }
         if (!g_profThread || g_inPresent || g_fpHudSeen || g_profN >= PROF_MAX) continue;   // update (0) and scene (1)
-        ph = g_fpSceneSeen ? 1 : 0;
+        ph = g_fpSceneSeen ? 1 : g_profRf;                    // 0 update, 1 scene, 2 in a landscape refresh, 3 after it
         if (SuspendThread(g_profThread) == (DWORD)-1) continue;
         memset(&cx, 0, sizeof cx); cx.ContextFlags = CONTEXT_CONTROL;
-        if (GetThreadContext(g_profThread, &cx)) {
-            uintptr_t ret = 0, sp = cx.Esp; int k;
-            if (cx.Eip < g_exeLo || cx.Eip >= g_exeHi)                // in a DLL: the nearest return address into Condor.exe
-                for (k = 0; k < 256 && !ret; k++, sp += 4) {
-                    uintptr_t v; if (IsBadReadPtr((void*)sp, 4)) break;
-                    v = *(uintptr_t*)sp;
-                    if (v >= g_exeLo + 0x1000 && v < g_exeHi && *(uint8_t*)(v - 5) == 0xE8) ret = v;   // after a call rel32
-                    else if (v >= g_exeLo + 0x1000 && v < g_exeHi && (*(uint8_t*)(v - 3) == 0xFF || *(uint8_t*)(v - 2) == 0xFF || *(uint8_t*)(v - 6) == 0xFF)) ret = v;
-                }
-            g_prof[g_profN].eip = cx.Eip; g_prof[g_profN].ret = ret; g_prof[g_profN].phase = ph; g_profN++;
-        }
+        ok = GetThreadContext(g_profThread, &cx);
+        esp = cx.Esp;
+        if (ok && esp && esp < g_profStackTop) { n = (int)(g_profStackTop - esp); if (n > PROF_STACK) n = PROF_STACK; memcpy(stk, (void*)esp, (size_t)n & ~3u); }
         ResumeThread(g_profThread);
+        if (!ok) continue;
+        n /= 4;
+        for (k = 0; k < n && !ret; k++) {                     // the nearest return address into Condor.exe (the caller)
+            uintptr_t v = stk[k];
+            if (IsExeRet(v) && (*(uint8_t*)(v - 5) == 0xE8 || *(uint8_t*)(v - 3) == 0xFF || *(uint8_t*)(v - 2) == 0xFF || *(uint8_t*)(v - 6) == 0xFF)) ret = v;
+        }
+        {                                                     // the EBP frame chain (in the copy): the callers (inclusive view)
+            int c = 0;
+            bp = cx.Ebp;
+            for (k = 0; k < 16 && c < PROF_CHAIN; k++) {
+                uintptr_t nb, r, o;
+                if (bp < esp || (o = (bp - esp) / 4) + 1 >= (uintptr_t)n) break;
+                nb = stk[o]; r = stk[o + 1];
+                if (IsExeRet(r)) g_prof[g_profN].chain[c++] = r;
+                if (nb <= bp || nb - bp > 0x100000) break;
+                bp = nb;
+            }
+            g_prof[g_profN].nc = c;
+        }
+        g_prof[g_profN].eip = cx.Eip; g_prof[g_profN].ret = ret; g_prof[g_profN].phase = ph; g_profN++;
     }
     return 0;
 }
@@ -184,32 +208,34 @@ static void ProfStart(void) {                                  // on the render 
     if (g_profThread) return;
     nt = (IMAGE_NT_HEADERS*)((uint8_t*)d + d->e_lfanew);
     g_exeLo = (uintptr_t)d; g_exeHi = g_exeLo + nt->OptionalHeader.SizeOfImage;
+    g_profStackTop = (uintptr_t)((NT_TIB*)NtCurrentTeb())->StackBase;
     g_profThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, GetCurrentThreadId());
     if (g_profThread) CreateThread(NULL, 0, ProfThread, NULL, 0, NULL);
 }
 static void ProfReport1(int phase);
 static void ProfReport(double updateMs, double sceneMs) {      // render thread, end of a frame
-    if (updateMs > 25) ProfReport1(0);
+    if (updateMs > 25) { ProfReport1(0); ProfReport1(2); ProfReport1(3); }
     if (sceneMs > 25) ProfReport1(1);
     g_profN = 0;
 }
 static void ProfReport1(int phase) {
-    int n = g_profN, i, j, o = 0, m = 0; char s[700];
+    int n = g_profN, i, j, o = 0, m = 0; char s[1200];
     static struct { uintptr_t eip, ret; int c; } top[64]; int nt = 0;
     for (i = 0; i < n; i++) m += g_prof[i].phase == phase;
     if (m > 3 && g_logf) {
         for (i = 0; i < n; i++) {                              // group by place: exe EIP (to 64 bytes) or DLL EIP (to 4 KB) + exe caller
-            uintptr_t e = g_prof[i].eip, r = g_prof[i].ret, key = (e >= g_exeLo && e < g_exeHi) ? (e & ~63u) : (e & ~4095u);
+            uintptr_t e = g_prof[i].eip, r = g_prof[i].ret, key = (e >= g_exeLo && e < g_exeHi) ? (e & ~63u) : (e & ~15u);   // (DLL: 16 bytes = one system call stub)
             if (g_prof[i].phase != phase) continue;
             for (j = 0; j < nt; j++) if (top[j].eip == key && top[j].ret == r) { top[j].c++; break; }
             if (j == nt && nt < 64) { top[nt].eip = key; top[nt].ret = r; top[nt].c = 1; nt++; }
         }
-        o = _snprintf(s, sizeof s, "  %s samples %d:", phase ? "scene" : "update", m);
-        for (j = 0; j < 6 && o < (int)sizeof s - 120; j++) {
+        o = _snprintf(s, sizeof s, "  %s samples %d:", phase == 1 ? "scene" : phase == 2 ? "in-refresh" : phase == 3 ? "after-refresh" : "update", m);
+        for (j = 0; j < 10 && o < (int)sizeof s - 120; j++) {
             int b = -1; char mod[MAX_PATH] = "?"; HMODULE hm;
             for (i = 0; i < nt; i++) if (top[i].c && (b < 0 || top[i].c > top[b].c)) b = i;
             if (b < 0) break;
-            if (top[b].eip >= g_exeLo && top[b].eip < g_exeHi) o += _snprintf(s + o, sizeof s - o, " %d x exe %06lx;", top[b].c, (unsigned long)(top[b].eip - g_exeLo + 0x400000));
+            if (top[b].eip >= g_exeLo && top[b].eip < g_exeHi) o += _snprintf(s + o, sizeof s - o, " %d x exe %06lx <- %06lx;", top[b].c, (unsigned long)(top[b].eip - g_exeLo + 0x400000),
+                                                                                top[b].ret ? (unsigned long)(top[b].ret - g_exeLo + 0x400000) : 0UL);
             else {
                 if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)top[b].eip, &hm) && hm) {
                     char* bs; GetModuleFileNameA(hm, mod, sizeof mod); bs = strrchr(mod, '\\'); if (bs) memmove(mod, bs + 1, strlen(bs));
@@ -217,6 +243,27 @@ static void ProfReport1(int phase) {
                                    top[b].ret ? (unsigned long)(top[b].ret - g_exeLo + 0x400000) : 0UL);
                 } else o += _snprintf(s + o, sizeof s - o, " %d x %08lx <- exe %06lx;", top[b].c, (unsigned long)top[b].eip, top[b].ret ? (unsigned long)(top[b].ret - g_exeLo + 0x400000) : 0UL);
             }
+            top[b].c = 0;
+        }
+        fprintf(g_logf, "%s\n", s); fflush(g_logf);
+        nt = 0;                                                 // inclusive: samples per caller in the frame chain (each counted once)
+        for (i = 0; i < n; i++) {
+            int c;
+            if (g_prof[i].phase != phase) continue;
+            for (c = 0; c < g_prof[i].nc; c++) {
+                uintptr_t r = g_prof[i].chain[c]; int d;
+                for (d = 0; d < c && g_prof[i].chain[d] != r; d++) ;
+                if (d < c) continue;
+                for (j = 0; j < nt; j++) if (top[j].ret == r) { top[j].c++; break; }
+                if (j == nt && nt < 64) { top[nt].ret = r; top[nt].c = 1; nt++; }
+            }
+        }
+        o = _snprintf(s, sizeof s, "    inclusive:");
+        for (j = 0; j < 16 && o < (int)sizeof s - 40; j++) {
+            int b = -1;
+            for (i = 0; i < nt; i++) if (top[i].c && (b < 0 || top[i].c > top[b].c)) b = i;
+            if (b < 0 || top[b].c < 2) break;
+            o += _snprintf(s + o, sizeof s - o, " %d x <- %06lx;", top[b].c, (unsigned long)(top[b].ret - g_exeLo + 0x400000));
             top[b].c = 0;
         }
         fprintf(g_logf, "%s\n", s); fflush(g_logf);
@@ -287,9 +334,632 @@ static void InstallSortFix(void) {
     if (r || !g_c3hSortOrig) g_cmpTiles = g_cmpList = 0;
     if (g_logf) { fprintf(g_logf, "postfx: fast sort of the game's distance lists %s (%d)\n", r || !g_c3hSortOrig ? "NOT installed" : "installed", r); fflush(g_logf); }
 }
+// ---- landscape refresh stages (diagnostics) ----------------------------------------------------------------------
+// FUN_006D6xxx "Landscape Refresh" (main thread, when the terrain cache threads have prepared a new terrain window) calls its stages
+// in a fixed order; a timestamp right after each call gives the time of each stage. Logged for every refresh.
+static const struct { uint32_t at; const char* name; } kRefreshPts[] = {
+    { 0x006D6199, "start" }, { 0x006D61D4, "Replay" },
+    { 0x0076D1AC, "LR.tiles" }, { 0x006D61ED, "LR.76D1AC" }, { 0x006D6200, "Avion.AfterRefresh" },
+    { 0x006D6219, "GroundObjects.AfterTesselate" }, { 0x006D6266, "Thermals" }, { 0x006D627F, "HighClouds" },
+    { 0x006D6298, "MiddleClouds" }, { 0x006D62AE, "Ghosts" }, { 0x006D62C4, "Cameras" }, { 0x006D62DD, "TaskHelpers" },
+    { 0x006D62F6, "Airports" } };
+#define N_REFRESH (sizeof kRefreshPts / sizeof kRefreshPts[0])
+static void* g_rfAddr[N_REFRESH]; static double g_rfT[N_REFRESH];
+static int g_rfPending;                                         // log the refresh frame's split at the next Present
+static volatile int g_inRefresh; static unsigned g_cbCalls; static double g_cbBytes, g_cbMs;   // CreateBuffer during a refresh
+typedef HRESULT (STDMETHODCALLTYPE* CreateBufferFn)(void* dev, const D3D11_BUFFER_DESC* d, const D3D11_SUBRESOURCE_DATA* init, ID3D11Buffer** out);
+static CreateBufferFn g_origCreateBuffer;
+// ---- terrain tile buffers: recycled instead of destroyed and created again -----------------------------------------
+// Land.Refresh (FUN_0075EF8C, the landscape refresh on the render thread, every few km of flight) gives each of the 20 x 20 terrain
+// tiles a new vertex and index buffer (FUN_0075DFF8 / FUN_0075E050: CreateBuffer DEFAULT with initial data, 800 calls, a few MB in
+// all) after releasing the old ones. Creating and destroying 800 GPU allocations took ~22 ms + the releases. These two callers get
+// buffers from a pool instead: size classes (the game draws with its own vertex/index counts, a larger buffer is fine), filled with
+// UpdateSubresource; we keep one reference to each, so the game's Release on the next refresh only makes it free again.
+#define TB_MAX 4096
+static struct { ID3D11Buffer* b; UINT size, bind; } g_tb[TB_MAX]; static int g_ntb; static uintptr_t g_tbRetVb, g_tbRetIb;
+static unsigned g_tbReused, g_tbNew;
+static UINT TbClass(UINT n) { UINT p = 1024, step; if (n <= p) return p; while (p < n) p <<= 1; step = p >> 3; return (n + step - 1) / step * step; }
+static HRESULT TerrainBuffer(void* dev, const D3D11_BUFFER_DESC* d, const D3D11_SUBRESOURCE_DATA* init, ID3D11Buffer** out) {
+    ID3D11DeviceContext* ctx = NULL; uint32_t c = 0; UINT cls = TbClass(d->ByteWidth); int i, freeIdx = -1; D3D11_BOX box;
+    if (!Rd32((uintptr_t)IdaAddrToRuntime(ADDR_CONTEXT_VAR), &c) || !c) return g_origCreateBuffer(dev, d, init, out);
+    ctx = (ID3D11DeviceContext*)(uintptr_t)c;
+    for (i = 0; i < g_ntb; i++) if (g_tb[i].size == cls && g_tb[i].bind == d->BindFlags) {
+        ULONG rc = ID3D11Buffer_AddRef(g_tb[i].b); ID3D11Buffer_Release(g_tb[i].b);
+        if (rc == 2) { freeIdx = i; break; }                    // only our reference: free
+    }
+    if (freeIdx < 0) {
+        D3D11_BUFFER_DESC nd = *d; ID3D11Buffer* b = NULL; HRESULT hr;
+        if (g_ntb >= TB_MAX) {                                  // full: drop free ones first
+            int k = 0;
+            for (i = 0; i < g_ntb; i++) { ULONG rc = ID3D11Buffer_AddRef(g_tb[i].b); ID3D11Buffer_Release(g_tb[i].b);
+                if (rc == 2) ID3D11Buffer_Release(g_tb[i].b); else g_tb[k++] = g_tb[i]; }
+            g_ntb = k;
+            if (g_ntb >= TB_MAX) return g_origCreateBuffer(dev, d, init, out);
+        }
+        nd.ByteWidth = cls;
+        hr = g_origCreateBuffer(dev, &nd, NULL, &b);
+        if (FAILED(hr) || !b) return g_origCreateBuffer(dev, d, init, out);
+        g_tb[g_ntb].b = b; g_tb[g_ntb].size = cls; g_tb[g_ntb].bind = d->BindFlags; freeIdx = g_ntb++;   // our reference
+        g_tbNew++;
+    } else g_tbReused++;
+    box.left = 0; box.right = d->ByteWidth; box.top = 0; box.bottom = 1; box.front = 0; box.back = 1;
+    if (init && init->pSysMem && d->ByteWidth) ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource*)g_tb[freeIdx].b, 0, &box, init->pSysMem, 0, 0);
+    ID3D11Buffer_AddRef(g_tb[freeIdx].b);                      // the game's reference
+    *out = g_tb[freeIdx].b;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE CreateBufferHook(void* dev, const D3D11_BUFFER_DESC* d, const D3D11_SUBRESOURCE_DATA* init, ID3D11Buffer** out) {
+    double t; HRESULT hr; uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    int terrain = (ret == g_tbRetVb || ret == g_tbRetIb) && g_tbRetVb && d && out && d->Usage == D3D11_USAGE_DEFAULT && !d->CPUAccessFlags && !d->MiscFlags;
+    if (!g_inRefresh && !terrain) return g_origCreateBuffer(dev, d, init, out);
+    t = PNow(); hr = terrain ? TerrainBuffer(dev, d, init, out) : g_origCreateBuffer(dev, d, init, out);
+    if (g_inRefresh) { g_cbMs += PNow() - t; g_cbCalls++; g_cbBytes += d ? d->ByteWidth : 0; }
+    return hr;
+}
+static unsigned g_mcSkipped, g_dacFast, g_dacSlow;
+uint32_t g_mvBytes, g_mvCalls;
+static void RefreshPt(void* address, DobbyRegisterContext* rc) {
+    int i; (void)rc;
+    for (i = 0; i < (int)N_REFRESH; i++) if (g_rfAddr[i] == address) break;
+    if (i == (int)N_REFRESH) return;
+    g_rfT[i] = PNow();
+    if (i == 0) { void AirportPrefetch(void); g_inRefresh = 1; g_cbCalls = 0; g_cbBytes = g_cbMs = 0; g_profRf = 2; g_mvBytes = g_mvCalls = 0; AirportPrefetch(); }
+    if (i == (int)N_REFRESH - 1) g_profRf = 3;
+    if (i == (int)N_REFRESH - 1 && g_logf) {
+        char s[900]; int o = 0, k;
+        g_inRefresh = 0;
+        o += _snprintf(s + o, sizeof s - o, "landscape refresh %.1f ms:", g_rfT[i] - g_rfT[0]);
+        for (k = 1; k < (int)N_REFRESH; k++) if (g_rfT[k] >= g_rfT[k - 1] && g_rfT[k] - g_rfT[k - 1] >= 0.5)
+            o += _snprintf(s + o, sizeof s - o, " %s %.1f;", kRefreshPts[k].name, g_rfT[k] - g_rfT[k - 1]);
+        o += _snprintf(s + o, sizeof s - o, " CreateBuffer %u x, %.1f MB, %.1f ms (terrain buffers reused %u, new %u, pool %d)", g_cbCalls,
+                       g_cbBytes / 1048576.0, g_cbMs, g_tbReused, g_tbNew, g_ntb);
+        g_tbReused = g_tbNew = 0;
+        fprintf(g_logf, "%s; GdiFlush skipped %u; Move %u x, %.1f MB; tile arrays copied in place %u, new %u\n", s, g_mcSkipped, g_mvCalls,
+                g_mvBytes / 1048576.0, g_dacFast, g_dacSlow); fflush(g_logf); g_mcSkipped = 0; g_dacFast = g_dacSlow = 0;
+        g_rfPending = 1;
+    }
+}
+static void InstallRefreshPts(void) {
+    int i, bad = 0;
+    for (i = 0; i < (int)N_REFRESH; i++) {
+        g_rfAddr[i] = IdaAddrToRuntime(kRefreshPts[i].at);
+        if (DobbyInstrument(g_rfAddr[i], RefreshPt)) { bad++; g_rfAddr[i] = NULL; }
+    }
+    if (g_logf) { fprintf(g_logf, "postfx: landscape refresh timing: %d of %d points\n", (int)N_REFRESH - bad, (int)N_REFRESH); fflush(g_logf); }
+}
+// The world update (0x6DA83C "Updating World", every frame, called at 0x6D63E7) has the same structure: its stages, logged (with
+// `frames on`) in a refresh frame or when it took > 15 ms.
+static const struct { uint32_t at; const char* name; } kWorldPts[] = {
+    { 0x006DA83C, "start" }, { 0x006DA85C, "CheckRefreshNeeded" }, { 0x006DA870, "Sun" }, { 0x006DA884, "Sky" }, { 0x006DA898, "Land" },
+    { 0x006DA8AC, "Thermals" }, { 0x006DA8C0, "CloudFog" }, { 0x006DA8D4, "Turbulence" }, { 0x006DA8E8, "HighClouds" },
+    { 0x006DA8FC, "GroundObjs" }, { 0x006DA910, "TaskHelpers" }, { 0x006D63EC, "Airports" } };
+#define N_WORLD (sizeof kWorldPts / sizeof kWorldPts[0])
+static void* g_wuAddr[N_WORLD]; static double g_wuT[N_WORLD];
+static unsigned g_thCalls, g_thSlowN; static double g_thAllMs, g_thMax;
+static const struct { uint32_t at; const char* name; } kThPts[] = {               // inside Thermals.Update 0x75CC2C
+    { 0x0075CC2C, "start" }, { 0x0075CCDF, "remove" }, { 0x0075CD1A, "update" }, { 0x0075CE02, "keys" }, { 0x0075CE4F, "sort" },
+    { 0x0075CE5F, "near" }, { 0x0075CE70, "75C768" } };
+#define N_TH (sizeof kThPts / sizeof kThPts[0])
+static void* g_tpAddr[N_TH]; static double g_tpT[N_TH];
+static void ThPt(void* address, DobbyRegisterContext* rc) {
+    int i; (void)rc;
+    for (i = 0; i < (int)N_TH; i++) if (g_tpAddr[i] == address) { g_tpT[i] = PNow(); break; }
+}
+static void WorldPt(void* address, DobbyRegisterContext* rc) {
+    int i; (void)rc;
+    for (i = 0; i < (int)N_WORLD; i++) if (g_wuAddr[i] == address) break;
+    if (i == (int)N_WORLD) return;
+    static FILETIME c0, e0, k0, u0; static IO_COUNTERS io0; static PROCESS_MEMORY_COUNTERS pm0;
+    g_wuT[i] = PNow();
+    if (i == 0) {
+        g_thCalls = g_thSlowN = 0; g_thAllMs = g_thMax = 0;
+        if (g_diag) { GetThreadTimes(GetCurrentThread(), &c0, &e0, &k0, &u0); GetProcessIoCounters(GetCurrentProcess(), &io0); pm0.cb = sizeof pm0; GetProcessMemoryInfo(GetCurrentProcess(), &pm0, sizeof pm0); }
+    }
+    if (i == (int)N_WORLD - 1 && g_logf && g_diag && g_wuT[0] > 0 && (g_rfPending || g_wuT[i] - g_wuT[0] > 15)) {
+        char s[1200]; int o = 0, k; FILETIME c1, e1, k1, u1; IO_COUNTERS io1; PROCESS_MEMORY_COUNTERS pm1;
+        GetThreadTimes(GetCurrentThread(), &c1, &e1, &k1, &u1); GetProcessIoCounters(GetCurrentProcess(), &io1); pm1.cb = sizeof pm1; GetProcessMemoryInfo(GetCurrentProcess(), &pm1, sizeof pm1);
+        #define FT64(f) (((uint64_t)(f).dwHighDateTime << 32) | (f).dwLowDateTime)
+        o += _snprintf(s + o, sizeof s - o, "  world update %.1f ms (thread user %.1f kernel %.1f ms; process reads %u, %.1f KB; page faults %u):", g_wuT[i] - g_wuT[0],
+                       (FT64(u1) - FT64(u0)) / 1e4, (FT64(k1) - FT64(k0)) / 1e4, (unsigned)(io1.ReadOperationCount - io0.ReadOperationCount),
+                       (io1.ReadTransferCount - io0.ReadTransferCount) / 1024.0, (unsigned)(pm1.PageFaultCount - pm0.PageFaultCount));
+        for (k = 1; k < (int)N_WORLD; k++) if (g_wuT[k] >= g_wuT[k - 1] && g_wuT[k] - g_wuT[k - 1] >= 0.3)
+            o += _snprintf(s + o, sizeof s - o, " %s %.1f;", kWorldPts[k].name, g_wuT[k] - g_wuT[k - 1]);
+        o += _snprintf(s + o, sizeof s - o, " (thermal updates %u, %.1f ms, %u over 0.1 ms, slowest %.2f) [", g_thCalls, g_thAllMs, g_thSlowN, g_thMax);
+        for (k = 1; k < (int)N_TH; k++) if (g_tpT[k] >= g_tpT[k - 1])
+            o += _snprintf(s + o, sizeof s - o, " %s %.1f", kThPts[k].name, g_tpT[k] - g_tpT[k - 1]);
+        o += _snprintf(s + o, sizeof s - o, " ]");
+        fprintf(g_logf, "%s\n", s); fflush(g_logf);
+    }
+}
+static void InstallWorldPts(void) {
+    int i, bad = 0;
+    for (i = 0; i < (int)N_WORLD; i++) {
+        g_wuAddr[i] = IdaAddrToRuntime(kWorldPts[i].at);
+        if (DobbyInstrument(g_wuAddr[i], WorldPt)) { bad++; g_wuAddr[i] = NULL; }
+    }
+    for (i = 0; i < (int)N_TH; i++) {
+        g_tpAddr[i] = IdaAddrToRuntime(kThPts[i].at);
+        if (DobbyInstrument(g_tpAddr[i], ThPt)) { bad++; g_tpAddr[i] = NULL; }
+    }
+    if (g_logf) { fprintf(g_logf, "postfx: world update timing: %d of %d points\n", (int)(N_WORLD + N_TH) - bad, (int)(N_WORLD + N_TH)); fflush(g_logf); }
+}
+// ---- faster System.Move ------------------------------------------------------------------------------------------
+// The game's System.Move (0x40335C; EAX = source, EDX = dest, ECX = count, overlapping allowed, count <= 0 = nothing) copies 8 bytes
+// at a time through the x87 FPU (fild/fistp). The landscape refresh copies the per-tile arrays with Copy() (FUN_00407614 ->
+// Move): ~10 ms of every refresh. Replaced by the C runtime's memmove (same meaning); the original is never called.
+void* g_c3hMoveOrig;
+__asm__(".text\n"
+        ".globl _C3hMoveThunk\n"
+        "_C3hMoveThunk:\n"
+        "    testl %ecx, %ecx\n"
+        "    jle 1f\n"
+        "    addl %ecx, _g_mvBytes\n    incl _g_mvCalls\n"        // (statistics; racy, only for the refresh log line)
+        "    pushl %ecx\n    pushl %eax\n    pushl %edx\n"    // memmove(dest, src, n)
+        "    call _memmove\n"
+        "    addl $12, %esp\n"
+        "1:  ret\n");
+void C3hMoveThunk(void);
+static void InstallMoveFix(void) {
+    int r = DobbyHook(IdaAddrToRuntime(0x0040335C), (dobby_dummy_func_t)C3hMoveThunk, (dobby_dummy_func_t*)&g_c3hMoveOrig);
+    if (g_logf) { fprintf(g_logf, "postfx: fast System.Move %s (%d)\n", r ? "NOT installed" : "installed", r); fflush(g_logf); }
+}
+// Land.Refresh (0x75EF8C) gives each of the 400 render tiles a copy of its cache tile's ~260 float arrays (the loop at 0x75F09A:
+// renderTile.arr[k] := Copy(cacheTile.arr[k]), dynamic arrays of Single, typeinfo 0x4AC7BC): ~105 000 Copy() calls and 118 MB
+// per refresh, each one allocating a new array and freeing the old one. When the old array has the same length and is not shared
+// (reference count 1), copying into it gives the same result without the allocation and the free (only the array's address stays
+// the old one). From that call site only; anything else (other length, shared, empty) runs the original Copy.
+static unsigned g_dacFast, g_dacSlow;
+__attribute__((cdecl)) int C3hDynCopyFast(const uint8_t* src, const void* ti, uint8_t** pdest, uintptr_t ret) {
+    static uintptr_t site; static const void* tiFloat; uint8_t* d;
+    if (!site) { site = (uintptr_t)IdaAddrToRuntime(0x0075F0C1); tiFloat = IdaAddrToRuntime(0x004AC7BC); }
+    if (ret != site) return 0;
+    if (ti != tiFloat || !src || !pdest || !(d = *pdest)) { g_dacSlow++; return 0; }
+    if (*(const int32_t*)(d - 8) != 1 || *(const int32_t*)(d - 4) != *(const int32_t*)(src - 4)) { g_dacSlow++; return 0; }
+    // (Measured: every refresh copies from the same source arrays as the refresh before, but about a quarter of them changed in
+    // place in between, so the copy cannot be skipped by comparing pointers.)
+    memmove(d, src, (size_t)*(const int32_t*)(src - 4) * 4);
+    g_dacFast++;
+    return 1;
+}
+void* g_dacOrig;
+__asm__(".text\n.globl _C3hDynCopyThunk\n_C3hDynCopyThunk:\n"            // EAX = source array, EDX = typeinfo, ECX = &dest
+        "    pushl %eax\n    pushl %ecx\n    pushl %edx\n"
+        "    pushl 12(%esp)\n    pushl %ecx\n    pushl %edx\n    pushl %eax\n"   // (src, ti, pdest, caller)
+        "    call _C3hDynCopyFast\n    addl $16, %esp\n"
+        "    testl %eax, %eax\n"
+        "    popl %edx\n    popl %ecx\n    popl %eax\n"
+        "    jz 1f\n"
+        "    ret\n"
+        "1:  jmp *_g_dacOrig\n");
+void C3hDynCopyThunk(void);
+static void InstallDynCopyFix(void) {                         // redirect that one call (0x75F0BC: call 0x407614) to the thunk
+    uint8_t* at = (uint8_t*)IdaAddrToRuntime(0x0075F0BC); DWORD old; int r = -1;
+    g_dacOrig = IdaAddrToRuntime(0x00407614);
+    if (at[0] == 0xE8 && (uint8_t*)at + 5 + *(int32_t*)(at + 1) == (uint8_t*)g_dacOrig && VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        *(int32_t*)(at + 1) = (int32_t)((uint8_t*)C3hDynCopyThunk - (at + 5));
+        VirtualProtect(at, 5, old, &old); FlushInstructionCache(GetCurrentProcess(), at, 5); r = 0;
+    }
+    if (g_logf) { fprintf(g_logf, "postfx: terrain tile array copy in place %s\n", r ? "NOT installed" : "installed"); fflush(g_logf); }
+}
+// Thermals.AfterTesselate (0x75CA74) runs in every landscape refresh. For each new thermal source it asks 0x75BA60 whether a
+// thermal of that source already exists: a linear scan of the thermal list [obj+0xA0] (TList: +4 items, +8 count) comparing
+// item[+0x34] with *(uint32*)source, so the refresh costs sources x thermals (10-20 ms). Replaced by a hash set of the item ids,
+// built on the first query of each AfterTesselate run (invalidated at its entry) and extended when the game appends thermals
+// (it only appends during the run). Same answers as the scan; any other list change (smaller count, other list) rebuilds.
+static struct { const void* list; int n, cap; uint32_t* key; } g_th;
+static void ThInvalidate(void* address, DobbyRegisterContext* rc) { (void)address; (void)rc; g_th.list = NULL; g_th.n = 0; }
+static void ThInsert(uint32_t k) {
+    uint32_t h = (k * 0x9E3779B1u) & (g_th.cap - 1);
+    while (g_th.key[h] != 0xFFFFFFFFu) { if (g_th.key[h] == k) return; h = (h + 1) & (g_th.cap - 1); }
+    g_th.key[h] = k;
+}
+__attribute__((cdecl)) uint8_t C3hThermalContains(const uint8_t* obj, const uint32_t* source) {
+    const uint8_t* list = *(const uint8_t* const*)(obj + 0xA0);
+    void* const* items = *(void* const* const*)(list + 4); int n = *(const int*)(list + 8), i;
+    uint32_t k = *source, h;
+    if (n <= 0) return 0;
+    if (list != g_th.list || n < g_th.n || n * 2 > g_th.cap) {  // (re)build
+        if (n * 2 > g_th.cap) {
+            int c = 1024; while (c < n * 4) c <<= 1;
+            free(g_th.key); g_th.key = (uint32_t*)malloc(c * sizeof(uint32_t)); g_th.cap = g_th.key ? c : 0;
+        }
+        g_th.list = list; g_th.n = 0;
+        if (g_th.key) memset(g_th.key, 0xFF, g_th.cap * sizeof(uint32_t));
+    }
+    if (!g_th.key) {                                            // no memory: the original scan
+        for (i = 0; i < n; i++) if (*(const uint32_t*)((const uint8_t*)items[i] + 0x34) == k) return 1;
+        return 0;
+    }
+    for (; g_th.n < n; g_th.n++) ThInsert(*(const uint32_t*)((const uint8_t*)items[g_th.n] + 0x34));
+    if (k == 0xFFFFFFFFu) {                                     // the empty marker itself: scan
+        for (i = 0; i < n; i++) if (*(const uint32_t*)((const uint8_t*)items[i] + 0x34) == k) return 1;
+        return 0;
+    }
+    h = (k * 0x9E3779B1u) & (g_th.cap - 1);
+    while (g_th.key[h] != 0xFFFFFFFFu) { if (g_th.key[h] == k) return 1; h = (h + 1) & (g_th.cap - 1); }
+    return 0;
+}
+void* g_c3hThOrig;
+__asm__(".text\n"
+        ".globl _C3hThermalThunk\n"
+        "_C3hThermalThunk:\n"                                    // Delphi register: EAX = obj, EDX = source; returns AL
+        "    pushl %ecx\n    pushl %edx\n    pushl %eax\n"
+        "    call _C3hThermalContains\n"
+        "    addl $8, %esp\n    popl %ecx\n"
+        "    movzbl %al, %eax\n"
+        "    ret\n");
+void C3hThermalThunk(void);
+static void InstallThermalFix(void) {
+    int r1 = DobbyInstrument(IdaAddrToRuntime(0x0075CA74), ThInvalidate);
+    int r2 = r1 ? -1 : DobbyHook(IdaAddrToRuntime(0x0075BA60), (dobby_dummy_func_t)C3hThermalThunk, (dobby_dummy_func_t*)&g_c3hThOrig);
+    if (g_logf) { fprintf(g_logf, "postfx: thermal lookup hash %s (%d %d)\n", r1 || r2 ? "NOT installed" : "installed", r1, r2); fflush(g_logf); }
+}
+// Cumulus creation budget. A thermal's update (0x75A154) creates its cloud (TCloud.Create 0x76D4D4: loads the .c3d model and
+// builds it, ~0.3 ms) when the thermal is in range and has none yet ([thermal+0xE0] = nil); a nil cloud is a normal state there
+// (the update then skips the cloud part and tries again next frame). After a landscape refresh 25-80 new thermals each create
+// their cloud in the same frame: 7-25 ms. From these two call sites the creations of one frame are limited to ~2 ms of work (at
+// least one per frame); the others return nil and so are created in the next frames (the clouds of new thermals, at the edge of
+// the refreshed area, appear a few frames later). Other callers of TCloud.Create are not affected.
+// Also timing (diagnostics): k 0 = TCloud.Create, 1 = the .c3d model load 0x771B98 (4 stack args).
+#define CLOUD_BUDGET_MS 2.0
+static double g_tmT0[2], g_tmMs[2], g_cloudSpent; static unsigned g_tmN[2], g_cloudFrame, g_cloudDeferred;
+void* g_tmOrig[2];
+__attribute__((cdecl)) void C3hTimePre(int k) { g_tmT0[k] = PNow(); }
+__attribute__((cdecl)) void C3hTimePost(int k) { double d = PNow() - g_tmT0[k]; g_tmMs[k] += d; g_tmN[k]++; if (k == 0) g_cloudSpent += d; }
+static double g_thSpent, g_thT0; static unsigned g_thDeferred, g_thFirst; static int g_thTimed, g_budgetOff;
+static int BudgetNewFrame(void) {                               // 1 when a new frame began since the last call (resets the budgets)
+    static DWORD tFrame; DWORD now = GetTickCount();            // (the time only as a fallback, should the HUD hook not run)
+    if (g_cloudFrame != g_hudTicks || now - tFrame > 40) { g_cloudFrame = g_hudTicks; tFrame = now; g_cloudSpent = g_thSpent = 0; return 1; }
+    return 0;
+}
+__attribute__((cdecl)) int C3hCloudAllow(uintptr_t ret) {
+    static uintptr_t site1, site2;
+    if (!site1) { site1 = (uintptr_t)IdaAddrToRuntime(0x0075A791); site2 = (uintptr_t)IdaAddrToRuntime(0x0075A7B3); }
+    if (!BudgetNewFrame() && !g_budgetOff && (ret == site1 || ret == site2) && g_cloudSpent >= CLOUD_BUDGET_MS) { g_cloudDeferred++; return 0; }
+    g_tmT0[0] = PNow();
+    return 1;
+}
+// The first update of a new thermal (0x75A154, EAX = thermal, EDX, one stack argument; its only caller is the thermals' update
+// loop 0x75CD11) is a full one (later ones of far thermals run only every few seconds, the game's own level of detail: every
+// 0.72 ms of game time per metre of distance beyond 3 km). A never updated thermal has [+0xAC] = -1.0 (constructor 0x7596C4).
+// After a landscape refresh all its new thermals get that first update in the same frame (10+ ms); here at most ~2 ms of first
+// updates run per frame, the others keep their "never updated" state and are updated in the next frames. They have no cloud
+// before (the cloud is created by the update), so nothing visible changes except that it appears a few frames later.
+// The same for the forced updates after a refresh: the refresh sets the byte 0x7D971C (cleared after the world update; only the
+// thermal update reads it, at 0x75A171), which makes every thermal (~3 000) do a full update instead of the distance based one:
+// ~15 ms in the refresh frame. Here a thermal whose forced update does not fit into ~2 ms of that frame sees the byte cleared (so
+// it does its usual update) and is remembered; in the next frames the remembered ones get their forced update (the byte set
+// around their call) within the same budget.
+#define THERMAL_BUDGET_MS 2.0
+static unsigned g_thCalls, g_thSlowN; static double g_thAllMs, g_thMax;     // all thermal updates of the frame (diagnostics)
+static const uint8_t* g_thCur; static void* g_thCloud0; static float g_thDist0; static double g_thMs0;
+static struct { const void** key; int cap, n; } g_fu;          // thermals with a pending forced update (open addressing set)
+static unsigned g_fuDone, g_fuDeferred; static int g_fuSet;    // (g_fuSet: the byte was changed around this call: 1 set, 2 cleared)
+static uint8_t* g_fuFlag;
+static int FuSlot(const void* p) { uint32_t h = ((uint32_t)(uintptr_t)p >> 4) * 0x9E3779B1u; int i = (int)(h & (uint32_t)(g_fu.cap - 1));
+    while (g_fu.key[i] && g_fu.key[i] != p) i = (i + 1) & (g_fu.cap - 1); return i; }
+static void FuAdd(const void* p) {
+    int i;
+    if (!g_fu.key) { g_fu.cap = 16384; g_fu.key = (const void**)calloc(g_fu.cap, sizeof(void*)); if (!g_fu.key) { g_fu.cap = 0; return; } }
+    if (g_fu.n * 2 >= g_fu.cap) return;                         // (full: that one keeps its usual update)
+    i = FuSlot(p); if (!g_fu.key[i]) { g_fu.key[i] = p; g_fu.n++; }
+}
+static int FuTake(const void* p) {                             // remove p if present (backward shift deletion); 1 when it was there
+    int i, j, k;
+    if (!g_fu.n) return 0;
+    i = FuSlot(p); if (!g_fu.key[i]) return 0;
+    g_fu.key[i] = NULL; g_fu.n--;
+    for (j = (i + 1) & (g_fu.cap - 1); g_fu.key[j]; j = (j + 1) & (g_fu.cap - 1)) {
+        k = (int)((((uint32_t)(uintptr_t)g_fu.key[j] >> 4) * 0x9E3779B1u) & (uint32_t)(g_fu.cap - 1));
+        if ((j > i && (k <= i || k > j)) || (j < i && (k <= i && k > j))) { g_fu.key[i] = g_fu.key[j]; g_fu.key[j] = NULL; i = j; }
+    }
+    return 1;
+}
+__attribute__((cdecl)) int C3hThermalUpdAllow(const uint8_t* th) {
+    int nf = BudgetNewFrame();
+    if (!g_fuFlag) g_fuFlag = (uint8_t*)IdaAddrToRuntime(0x007D971C);
+    g_thTimed = 2; g_thCalls++; g_fuSet = 0;
+    if (*(const uint32_t*)(th + 0xAC) == 0xBF800000u) {                                                   // a first update
+        if (!nf && !g_budgetOff && g_thSpent >= THERMAL_BUDGET_MS) { g_thDeferred++; g_thTimed = 0; return 0; }
+        g_thTimed = 1; g_thFirst++;
+    } else if (*g_fuFlag) {                                                                                // forced (refresh frame)
+        static unsigned clearedAt;
+        if (clearedAt != g_hudTicks && g_fu.n) { memset(g_fu.key, 0, g_fu.cap * sizeof(void*)); g_fu.n = 0; }  // a new refresh: all again
+        clearedAt = g_hudTicks;
+        if (g_thSpent >= THERMAL_BUDGET_MS && !g_budgetOff) { *g_fuFlag = 0; g_fuSet = 2; FuAdd(th); g_fuDeferred++; }
+        else g_thTimed = 1;
+    } else if (g_fu.n && g_thSpent < THERMAL_BUDGET_MS && FuTake(th)) { *g_fuFlag = 1; g_fuSet = 1; g_thTimed = 1; g_fuDone++; }
+    if (g_thTimed == 2 && !g_diag) { g_thTimed = 0; return 1; }  // an ordinary update: timed only for the statistics
+    g_thCur = th; g_thCloud0 = *(void* const*)(th + 0xE0); g_thDist0 = *(const float*)(th + 0x78); g_thMs0 = g_tmMs[0];
+    g_thT0 = PNow();
+    return 1;
+}
+__attribute__((cdecl)) void C3hThermalUpdPost(void) {
+    double d;
+    if (g_fuSet) { *g_fuFlag = g_fuSet == 2; g_fuSet = 0; }    // restore the byte
+    if (!g_thTimed) return;
+    d = PNow() - g_thT0;
+    if (g_thTimed == 1) g_thSpent += d;
+    g_thAllMs += d; if (d > 0.1) g_thSlowN++; if (d > g_thMax) g_thMax = d;
+    if (d > 5 && g_logf && g_diag)
+        fprintf(g_logf, "  slow thermal update %.1f ms: thermal %p first %d, cloud %p -> %p (creation %.1f ms), distance %.0f -> %.0f m, age %.3f\n", d,
+                (void*)g_thCur, g_thTimed == 1, g_thCloud0, *(void* const*)(g_thCur + 0xE0), g_tmMs[0] - g_thMs0, g_thDist0,
+                *(const float*)(g_thCur + 0x78), *(const float*)(g_thCur + 0x14));
+    g_thTimed = 0;
+}
+void* g_thUpdOrig; int g_thAllow;
+__asm__(".text\n.globl _C3hThermalUpdThunk\n_C3hThermalUpdThunk:\n"
+        "    pushl %eax\n    pushl %ecx\n    pushl %edx\n"
+        "    pushl %eax\n    call _C3hThermalUpdAllow\n    addl $4, %esp\n"
+        "    movl %eax, _g_thAllow\n"
+        "    popl %edx\n    popl %ecx\n    popl %eax\n"
+        "    cmpl $0, _g_thAllow\n"
+        "    je 1f\n"
+        "    pushl 4(%esp)\n"                                                     // the stack argument again
+        "    call *_g_thUpdOrig\n"
+        "    pushl %eax\n    pushl %edx\n    call _C3hThermalUpdPost\n    popl %edx\n    popl %eax\n"
+        "1:  ret $4\n");
+void C3hThermalUpdThunk(void);
+__asm__(".text\n.globl _C3hCloudCreateThunk\n_C3hCloudCreateThunk:\n"
+        "    pushl %eax\n    pushl %ecx\n    pushl %edx\n"
+        "    pushl 12(%esp)\n    call _C3hCloudAllow\n    addl $4, %esp\n"     // the caller's return address
+        "    testl %eax, %eax\n"
+        "    popl %edx\n    popl %ecx\n    popl %eax\n"
+        "    jz 1f\n"
+        "    pushl 8(%esp)\n    pushl 8(%esp)\n"                                  // the two stack arguments again
+        "    call *_g_tmOrig\n"
+        "    pushl %eax\n    pushl %edx\n    pushl $0\n    call _C3hTimePost\n"
+        "    addl $4, %esp\n    popl %edx\n    popl %eax\n"
+        "    ret $8\n"
+        "1:  xorl %eax, %eax\n"                                                   // deferred: no cloud this frame
+        "    ret $8\n");
+void C3hCloudCreateThunk(void);
+#define TIMED_THUNK(name, k, nargs)                                                                             \
+    __asm__(".text\n.globl _" #name "\n_" #name ":\n"                                                       \
+            "    pushl %eax\n    pushl %ecx\n    pushl %edx\n    pushl $" #k "\n    call _C3hTimePre\n"      \
+            "    addl $4, %esp\n    popl %edx\n    popl %ecx\n    popl %eax\n"                                \
+            "    .rept " #nargs "\n    pushl (4*" #nargs ")(%esp)\n    .endr\n"                                 \
+            "    call *_g_tmOrig+(4*" #k ")\n"                                                                  \
+            "    pushl %eax\n    pushl %edx\n    pushl $" #k "\n    call _C3hTimePost\n"                        \
+            "    addl $4, %esp\n    popl %edx\n    popl %eax\n"                                                 \
+            "    ret $(4*" #nargs ")\n");                                                                       \
+    void name(void);
+TIMED_THUNK(C3hModelLoadThunk, 1, 4)
+static void InstallTimers(void) {
+    int r1 = DobbyHook(IdaAddrToRuntime(0x0076D4D4), (dobby_dummy_func_t)C3hCloudCreateThunk, (dobby_dummy_func_t*)&g_tmOrig[0]);
+    int r2 = DobbyHook(IdaAddrToRuntime(0x00771B98), (dobby_dummy_func_t)C3hModelLoadThunk, (dobby_dummy_func_t*)&g_tmOrig[1]);
+    int r3 = DobbyHook(IdaAddrToRuntime(0x0075A154), (dobby_dummy_func_t)C3hThermalUpdThunk, (dobby_dummy_func_t*)&g_thUpdOrig);
+    if (g_logf) { fprintf(g_logf, "postfx: cloud / new thermal budgets %d %d %d\n", r1, r2, r3); fflush(g_logf); }
+}
+// MiddleClouds refresh (0x73CBF8, in every landscape refresh): copies a cloud bitmap row by row (for each row TBitmap.ScanLine of
+// the source and of the destination, then Move) and uploads it with UpdateSubresource. TBitmap.ScanLine (0x43B9E4) calls GdiFlush
+// every time (a system call that flushes this thread's batched GDI drawing): 2 per row, thousands per refresh, ~6 ms. Nothing draws
+// with GDI inside that function, so after its first GdiFlush the others have nothing to flush: they are skipped there (the import
+// slot 0x7DC4EC is only used by ScanLine; everywhere else GdiFlush runs as before).
+static BOOL (WINAPI* g_origGdiFlush)(void); static volatile int g_mcIn, g_mcFlushed; static DWORD g_mcTid; static unsigned g_mcSkipped;
+static BOOL WINAPI GdiFlushHook(void) {
+    if (g_mcIn && GetCurrentThreadId() == g_mcTid) { if (g_mcFlushed) { g_mcSkipped++; return TRUE; } g_mcFlushed = 1; }
+    return g_origGdiFlush();
+}
+__attribute__((cdecl)) void C3hMcEnter(void) { g_mcTid = GetCurrentThreadId(); g_mcFlushed = 0; g_mcIn = 1; }
+__attribute__((cdecl)) void C3hMcLeave(void) { g_mcIn = 0; }
+void* g_mcOrig;
+__asm__(".text\n.globl _C3hMcThunk\n_C3hMcThunk:\n"                         // EAX = self (the only argument)
+        "    pushl %eax\n    call _C3hMcEnter\n    popl %eax\n"
+        "    call *_g_mcOrig\n"
+        "    pushl %eax\n    call _C3hMcLeave\n    popl %eax\n"
+        "    ret\n");
+void C3hMcThunk(void);
+static void InstallGdiFlushFix(void) {
+    void** slot = (void**)IdaAddrToRuntime(0x007DC4EC); DWORD old; int r = -1;
+    void* gf = (void*)GetProcAddress(GetModuleHandleA("gdi32.dll"), "GdiFlush");
+    if (!IsBadReadPtr(slot, 4) && *slot && gf && VirtualProtect(slot, 4, PAGE_READWRITE, &old)) {
+        r = DobbyHook(IdaAddrToRuntime(0x0073CBF8), (dobby_dummy_func_t)C3hMcThunk, (dobby_dummy_func_t*)&g_mcOrig);
+        if (r == 0) { g_origGdiFlush = (BOOL (WINAPI*)(void))*slot; *slot = (void*)GdiFlushHook; }
+        VirtualProtect(slot, 4, old, &old);
+    }
+    if (g_logf) { fprintf(g_logf, "postfx: GdiFlush skip in MiddleClouds %s (%d)\n", r == 0 ? "installed" : "NOT installed", r); fflush(g_logf); }
+}
+// Texture loads of the game's models (0x5C434C -> import D3DX11CreateShaderResourceViewFromFileA, IAT slot 0x7DCAA0). Airport
+// models come with big uncompressed DDS textures without mip maps (Kaneohe: a 2176x1920 32-bit ground texture), for which D3DX
+// computes the whole mip chain on the CPU: ~150 ms of a ~290 ms hitch when the airport comes into range. Such a file (DDS,
+// default load info, uncompressed 32 bit with A8R8G8B8 / X8R8G8B8 / A8B8G8R8 masks, one mip level, 2D) is loaded here instead:
+// the top level uploaded and the mip chain made on the GPU (GenerateMips). Same size and format as D3DX gives, all levels; the
+// smaller levels are box filtered by the GPU instead of D3DX's CPU filter. Everything else goes to D3DX as before.
+// Timed; with `frames on` a load over 5 ms is logged with the file's DDS header.
+typedef HRESULT (WINAPI* SrvFromFileFn)(void* dev, const char* file, void* loadInfo, void* pump, void** srv, HRESULT* hr);
+typedef HRESULT (WINAPI* SrvFromMemFn)(void* dev, const void* data, SIZE_T n, void* loadInfo, void* pump, void** srv, HRESULT* hr);
+static SrvFromFileFn g_origSrvFromFile; static SrvFromMemFn g_srvFromMem; static double g_txMs; static unsigned g_txN, g_txFast, g_txMem;
+static DXGI_FORMAT DdsGpuMipFormat(const uint32_t* hd, size_t size) {   // the DDS files the GPU mip path takes (else UNKNOWN)
+    // hd: 0 magic, 1 header size, 3 height, 4 width, 7 mip count, 20 pf flags, 22 bits, 23..26 R G B A masks, 28 caps2
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    if (size < 128 || hd[0] != 0x20534444 || hd[1] != 124) return fmt;
+    if ((hd[20] & 0x44) == 0x40 && hd[22] == 32 && hd[7] <= 1 && !(hd[28] & 0xFE00) && hd[3] && hd[4] && hd[3] <= 16384 && hd[4] <= 16384
+        && size >= 128 + (size_t)hd[3] * hd[4] * 4) {
+        int alpha = (hd[20] & 1) && hd[26] == 0xFF000000u;
+        if (hd[23] == 0x00FF0000u && hd[24] == 0x0000FF00u && hd[25] == 0x000000FFu) fmt = alpha ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_B8G8R8X8_UNORM;
+        else if (hd[23] == 0x000000FFu && hd[24] == 0x0000FF00u && hd[25] == 0x00FF0000u && alpha) fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    return fmt;
+}
+static HRESULT GpuMipSrv(ID3D11Device* dev, DXGI_FORMAT fmt, uint32_t w, uint32_t h, const uint8_t* px, ID3D11ShaderResourceView** out) {
+    ID3D11Texture2D* tex = NULL; ID3D11ShaderResourceView* srv = NULL; ID3D11DeviceContext* ctx = NULL; UINT fs = 0; HRESULT hr;
+    D3D11_TEXTURE2D_DESC td;
+    if (FAILED(ID3D11Device_CheckFormatSupport(dev, fmt, &fs)) || !(fs & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)) return E_NOTIMPL;
+    memset(&td, 0, sizeof td);
+    td.Width = w; td.Height = h; td.MipLevels = 0; td.ArraySize = 1; td.Format = fmt; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET; td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    hr = ID3D11Device_CreateTexture2D(dev, &td, NULL, &tex);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource*)tex, NULL, &srv);
+    if (SUCCEEDED(hr)) {
+        ID3D11Device_GetImmediateContext(dev, &ctx);
+        ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource*)tex, 0, NULL, px, w * 4, 0);
+        ID3D11DeviceContext_GenerateMips(ctx, srv);
+        ID3D11DeviceContext_Release(ctx);
+        *out = srv; srv = NULL; g_txFast++;
+    }
+    if (srv) ID3D11ShaderResourceView_Release(srv);
+    if (tex) ID3D11Texture2D_Release(tex);
+    return FAILED(hr) ? E_NOTIMPL : S_OK;
+}
+static HRESULT FastDdsFile(ID3D11Device* dev, const char* file, ID3D11ShaderResourceView** out) {
+    HANDLE f; uint32_t hd[32]; DWORD got = 0, size; uint8_t* px; DXGI_FORMAT fmt; HRESULT hr = E_NOTIMPL;
+    const char* dot = file ? strrchr(file, '.') : NULL;
+    if (!dot || _stricmp(dot, ".dds")) return E_NOTIMPL;
+    f = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return E_NOTIMPL;
+    size = GetFileSize(f, NULL);
+    if (!ReadFile(f, hd, sizeof hd, &got, NULL) || got != sizeof hd || (fmt = DdsGpuMipFormat(hd, size)) == DXGI_FORMAT_UNKNOWN) { CloseHandle(f); return E_NOTIMPL; }
+    px = (uint8_t*)malloc((size_t)hd[3] * hd[4] * 4);
+    if (px && SetFilePointer(f, 128, NULL, FILE_BEGIN) == 128 && ReadFile(f, px, hd[3] * hd[4] * 4, &got, NULL) && got == hd[3] * hd[4] * 4)
+        hr = GpuMipSrv(dev, fmt, hd[4], hd[3], px, out);
+    free(px); CloseHandle(f);
+    return hr;
+}
+// The airport textures of the landscape, kept in memory (see AirportPrefetch): relative path as the game asks for it, data.
+typedef struct { char path[MAX_PATH]; uint8_t* data; uint32_t size; } ApTex;
+static ApTex* g_apTex; static volatile LONG g_apN; static int g_apCap;
+static const ApTex* ApFind(const char* file) {
+    LONG n = g_apN, i; const char* f = file;
+    char exe[MAX_PATH]; size_t el;
+    if (!n || !file) return NULL;
+    GetModuleFileNameA(NULL, exe, sizeof exe); { char* bs = strrchr(exe, '\\'); if (bs) bs[1] = 0; }
+    el = strlen(exe); if (!_strnicmp(f, exe, el)) f += el;   // (absolute path below the game folder: compare the relative part)
+    for (i = 0; i < n; i++) if (!_stricmp(g_apTex[i].path, f)) return &g_apTex[i];
+    return NULL;
+}
+static HRESULT WINAPI SrvFromFileHook(void* dev, const char* file, void* loadInfo, void* pump, void** srv, HRESULT* phr) {
+    double t = PNow(), d; HRESULT r = E_NOTIMPL; const ApTex* ap = NULL;
+    // Only on the render thread: the fast path uses the immediate context (UpdateSubresource, GenerateMips), which belongs to it;
+    // the game's cache threads load textures through the same function.
+    if (!loadInfo && !pump && dev && srv && GetCurrentThreadId() == g_renderTid) {
+        ap = ApFind(file);
+        if (ap && !g_srvFromMem) { HMODULE dx = GetModuleHandleA("d3dx11_43.dll"); if (dx) g_srvFromMem = (SrvFromMemFn)GetProcAddress(dx, "D3DX11CreateShaderResourceViewFromMemory"); }
+        if (ap) {                                                // in memory: no disk access at all
+            DXGI_FORMAT fmt = DdsGpuMipFormat((const uint32_t*)ap->data, ap->size);
+            if (fmt != DXGI_FORMAT_UNKNOWN) r = GpuMipSrv((ID3D11Device*)dev, fmt, ((const uint32_t*)ap->data)[4], ((const uint32_t*)ap->data)[3], ap->data + 128, (ID3D11ShaderResourceView**)srv);
+            if (r == E_NOTIMPL && g_srvFromMem && FAILED(r = g_srvFromMem(dev, ap->data, ap->size, NULL, NULL, srv, phr))) r = E_NOTIMPL;
+            if (r != E_NOTIMPL) g_txMem++;
+        } else r = FastDdsFile((ID3D11Device*)dev, file, (ID3D11ShaderResourceView**)srv);
+    }
+    if (r == E_NOTIMPL) r = g_origSrvFromFile(dev, file, loadInfo, pump, srv, phr);
+    else if (phr) *phr = r;
+    d = PNow() - t; g_txMs += d; g_txN++;
+    if (d > 5 && g_logf && g_diag) {
+        uint32_t hd[32] = {0}; DWORD got = 0; HANDLE f = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE) { ReadFile(f, hd, sizeof hd, &got, NULL); CloseHandle(f); }
+        fprintf(g_logf, "  texture load %.1f ms: %s (%s; loadinfo %p; %s %ux%u, %u mips, fourcc %.4s, bits %u, flags %08x)\n", d, file ? file : "?",
+                ap ? "from memory" : "from disk", loadInfo, hd[0] == 0x20534444 ? "DDS" : "not DDS", hd[4], hd[3], hd[7], (const char*)&hd[21], hd[22], hd[20]);
+        fflush(g_logf);
+    }
+    return r;
+}
+// Airport textures are read from disk by the main thread when an airport comes into range (Kaneohe: 4 files, 22 MB). On a hard disk
+// that is ~100-200 ms of waiting, and Windows' file cache did not keep them (gone again within minutes while the autogen helper
+// streams). So at the first landscape refresh of a flight a background thread (low CPU and I/O priority, the game's own reads go
+// first) reads all of the landscape's Landscapes\<name>\Airports\Textures into memory, if they are at most 64 MB together (Oahu:
+// 12 files, 33 MB; big landscapes with hundreds of airports are left as they are). The texture loads above then use these bytes:
+// the GPU mip path, or D3DX11CreateShaderResourceViewFromMemory (the same D3DX loader, just without the file).
+#define AP_MEM_MAX (64u << 20)
+static char g_apfLs[64]; static volatile LONG g_apBusy;      // (g_apBusy: a prefetch thread runs)
+typedef struct { char root[MAX_PATH]; char rel[MAX_PATH]; } ApJob;
+static DWORD WINAPI AirportPrefetchThread(LPVOID arg) {
+    enum { MAXD = 512 };
+    ApJob* job = (ApJob*)arg; char (*dirs)[MAX_PATH] = malloc(MAXD * MAX_PATH); int nd = 1, di; unsigned nf = 0; unsigned long long total = 0, done = 0;
+    double t0 = PNow();
+    typedef BOOL (WINAPI* SetFileInfoFn)(HANDLE, int, LPVOID, DWORD);
+    SetFileInfoFn setInfo = (SetFileInfoFn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetFileInformationByHandle");
+    if (!dirs) { free(job); g_apBusy = 0; return 0; }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    strcpy(dirs[0], job->rel);                                 // relative to the game folder (as the game names the files)
+    for (di = 0; di < nd; di++) {                               // pass 1: size (and the subfolders, one per airport)
+        WIN32_FIND_DATAA fd; char pat[MAX_PATH]; HANDLE h;
+        _snprintf(pat, sizeof pat, "%s\\%s\\*", job->root, dirs[di]);
+        if ((h = FindFirstFileA(pat, &fd)) == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.cFileName[0] == '.') continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { if (nd < MAXD) _snprintf(dirs[nd++], MAX_PATH, "%s\\%s", dirs[di], fd.cFileName); else total = ~0ull >> 1; }
+            else { total += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow; nf++; }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (!nf || total > AP_MEM_MAX || (int)nf > g_apCap) {
+        if (g_logf) { fprintf(g_logf, "postfx: airport textures %s: %u files, %.0f MB, not kept in memory\n", job->rel, nf, total / 1048576.0); fflush(g_logf); }
+        free(dirs); free(job); g_apBusy = 0; return 0;
+    }
+    for (di = 0; di < nd; di++) {                               // pass 2: read them
+        WIN32_FIND_DATAA fd; char pat[MAX_PATH], fn[MAX_PATH]; HANDLE h, f; DWORD got;
+        _snprintf(pat, sizeof pat, "%s\\%s\\*", job->root, dirs[di]);
+        if ((h = FindFirstFileA(pat, &fd)) == INVALID_HANDLE_VALUE) continue;
+        do {
+            ApTex* e; DWORD size;
+            if (fd.cFileName[0] == '.' || (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || g_apN >= g_apCap) continue;
+            _snprintf(fn, sizeof fn, "%s\\%s\\%s", job->root, dirs[di], fd.cFileName);
+            f = CreateFileA(fn, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            if (f == INVALID_HANDLE_VALUE) continue;
+            if (setInfo) { int hint = 0; setInfo(f, 12, &hint, sizeof hint); }  // FileIoPriorityHintInfo: IoPriorityHintVeryLow
+            size = GetFileSize(f, NULL);
+            e = &g_apTex[g_apN];
+            e->data = (size && size <= AP_MEM_MAX) ? (uint8_t*)malloc(size) : NULL;
+            if (e->data && ReadFile(f, e->data, size, &got, NULL) && got == size) {
+                _snprintf(e->path, MAX_PATH, "%s\\%s", dirs[di], fd.cFileName); e->size = size; done += size;
+                InterlockedIncrement(&g_apN);                   // published (the main thread only looks at entries below g_apN)
+            } else { free(e->data); e->data = NULL; }
+            CloseHandle(f);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    free(dirs);
+    if (g_logf) { fprintf(g_logf, "postfx: airport textures %s: %ld files, %.0f MB kept in memory (read in %.1f s)\n", job->rel, g_apN, done / 1048576.0, (PNow() - t0) / 1000); fflush(g_logf); }
+    free(job); g_apBusy = 0;
+    return 0;
+}
+void AirportPrefetch(void) {                                   // main thread, at a landscape refresh
+    uint32_t p; const uint8_t* nm; char name[64], *bs; int n; LONG i; ApJob* job;
+    p = *(const uint32_t*)IdaAddrToRuntime(0x00793584);        // the landscape object (its name: short string at +0xDC)
+    if (!p || IsBadReadPtr((void*)(uintptr_t)(p + 0xDC), 64)) return;
+    nm = (const uint8_t*)(uintptr_t)(p + 0xDC); n = nm[0] < 63 ? nm[0] : 63;
+    if (!n) return;
+    memcpy(name, nm + 1, n); name[n] = 0;
+    if (!_stricmp(name, g_apfLs)) return;                       // already done for this landscape
+    if (g_apBusy) return;                                       // (the previous landscape's thread still runs: next refresh)
+    strcpy(g_apfLs, name);
+    for (i = 0; i < g_apN; i++) free(g_apTex[i].data);          // another landscape: the previous one's textures go
+    g_apN = 0;
+    if (!g_apTex) { g_apCap = 1024; g_apTex = (ApTex*)calloc(g_apCap, sizeof(ApTex)); if (!g_apTex) { g_apCap = 0; return; } }
+    job = (ApJob*)malloc(sizeof *job);
+    if (!job) return;
+    GetModuleFileNameA(NULL, job->root, sizeof job->root); bs = strrchr(job->root, '\\'); if (bs) *bs = 0;
+    _snprintf(job->rel, sizeof job->rel, "Landscapes\\%s\\Airports\\Textures", name);
+    g_apBusy = 1;
+    { HANDLE th = CreateThread(NULL, 0, AirportPrefetchThread, job, 0, NULL); if (th) CloseHandle(th); else { free(job); g_apBusy = 0; } }
+}
+static void InstallTexLoadTimer(void) {
+    void** slot = (void**)IdaAddrToRuntime(0x007DCAA0); DWORD old; int r = -1;
+    if (!IsBadReadPtr(slot, 4) && *slot && VirtualProtect(slot, 4, PAGE_READWRITE, &old)) {
+        g_origSrvFromFile = (SrvFromFileFn)*slot; *slot = (void*)SrvFromFileHook; r = 0;
+        VirtualProtect(slot, 4, old, &old);
+    }
+    if (g_logf) { fprintf(g_logf, "postfx: model texture load timing %s\n", r ? "NOT installed" : "installed"); fflush(g_logf); }
+}
 static void SortReport(char* s, size_t n) { _snprintf(s, n, "; sorts %u (%u fast) of %u items", g_srtCalls, g_srtFast, g_srtItems); }
 static void SortReset(void) { g_srtCalls = g_srtItems = g_srtFast = 0; }
 static void FrameParts(double b, double e) {
+    if (g_rfPending && g_logf) {                                // the frame of a landscape refresh: update before / after it
+        g_rfPending = 0;
+        if (g_fpPrevEnd && g_rfT[0] > g_fpPrevEnd && g_fpSceneSeen)
+            { fprintf(g_logf, "  refresh frame %.1f ms: update before the refresh %.1f, refresh %.1f, update after it %.1f, scene %.1f, hud+present %.1f;"
+                      " clouds created %u (%.1f ms), models loaded %u (%.1f ms), deferred %u; new thermals updated %u, deferred %u;"
+                      " forced thermal updates deferred %u\n",
+                      e - g_fpPrevEnd, g_rfT[0] - g_fpPrevEnd, g_rfT[N_REFRESH - 1] - g_rfT[0], g_fpScene - g_rfT[N_REFRESH - 1], b - g_fpScene, e - b,
+                      g_tmN[0], g_tmMs[0], g_tmN[1], g_tmMs[1], g_cloudDeferred, g_thFirst, g_thDeferred, g_fuDeferred); fflush(g_logf); }
+    }
+    else if (g_logf && g_diag && (g_tmN[0] || g_thFirst || g_fuDone) && (g_cloudDeferred || g_thDeferred || g_fuDone || e - g_fpPrevEnd > 25)) {  // other frames
+        fprintf(g_logf, "  clouds created %u (%.1f ms), deferred %u; new thermals updated %u, deferred %u; forced thermal updates %u (%d pending); in frame %.1f ms\n",
+                g_tmN[0], g_tmMs[0], g_cloudDeferred, g_thFirst, g_thDeferred, g_fuDone, g_fu.n, e - g_fpPrevEnd);
+        fflush(g_logf);
+    }
+    g_tmN[0] = g_tmN[1] = 0; g_tmMs[0] = g_tmMs[1] = 0; g_cloudDeferred = g_thFirst = g_thDeferred = g_fuDone = g_fuDeferred = 0;
     if (g_fpPrevEnd && g_fpSceneSeen && g_fpHudSeen && g_fpScene >= g_fpPrevEnd && g_fpHud >= g_fpScene && b >= g_fpHud) {
         double p[5]; int k;
         p[0] = e - g_fpPrevEnd; p[1] = g_fpScene - g_fpPrevEnd; p[2] = g_fpHud - g_fpScene; p[3] = b - g_fpHud; p[4] = e - b;
@@ -385,7 +1055,7 @@ static void HookPresent(void* swapChain) {                     // inline detour 
 }
 static void STDMETHODCALLTYPE ClearDsvHook(ID3D11DeviceContext* self, ID3D11DepthStencilView* dsv, UINT flags, FLOAT d, UINT8 st) {
     long outer = g_clearPass;
-    if (!g_fpSceneSeen) { g_fpScene = PNow(); g_fpSceneSeen = 1; }
+    if (!g_fpSceneSeen) { g_fpScene = PNow(); g_fpSceneSeen = 1; g_profRf = 0; }
     g_clearPass = 1;
     ClearDsvHookBody(self, dsv, flags, d, st);
     g_clearPass = outer;
@@ -931,6 +1601,9 @@ static void HudPre(void* address, DobbyRegisterContext* rc) {
     int ovDrawn = g_ovDrawn;
     g_ovDrawn = 0;
     if (!g_fpHudSeen) { g_fpHud = PNow(); g_fpHudSeen = 1; }
+    g_hudTicks++;                                               // (cloud budget frames)
+    if (!g_renderTid) g_renderTid = GetCurrentThreadId();
+    g_mcIn = 0;                                                 // (MiddleClouds GdiFlush skip: never past the frame)
     if (g_dead) return;
     g_frames++;
     FreezeFrame();                       // Ctrl+Shift+F freeze toggle, pending `att` (main thread)
@@ -958,6 +1631,11 @@ static void HudPre(void* address, DobbyRegisterContext* rc) {
     if (!color || !depth || !rtv) return;
     g_mainDepth = (ID3D11Texture2D*)(uintptr_t)depth;
     HookClear((ID3D11DeviceContext*)(uintptr_t)ctx);
+    {   static int cbHooked; void** vt = *(void***)(uintptr_t)dev;
+        if (!cbHooked) { int r = -1; cbHooked = 1;
+            if (!IsWine() && !Chpe_IsNativeCode(vt[3])) r = DobbyHook(vt[3], (dobby_dummy_func_t)CreateBufferHook, (dobby_dummy_func_t*)&g_origCreateBuffer);
+            if (r == 0 && g_origCreateBuffer) { g_tbRetVb = (uintptr_t)IdaAddrToRuntime(0x0075E04A); g_tbRetIb = (uintptr_t)IdaAddrToRuntime(0x0075E09D); }
+            if (g_logf) { fprintf(g_logf, "postfx: terrain buffer recycling %s\n", g_tbRetVb ? "on" : "off (CreateBuffer not hooked)"); fflush(g_logf); } } }
     if (g_diag) HookDraws((ID3D11DeviceContext*)(uintptr_t)ctx);
     if (!ReadProjection(&cam)) { Diag("postfx: projection rejected"); return; }
     cam.time = (float)(GetTickCount() % 3600000u) / 1000.0f;
@@ -1700,6 +2378,8 @@ static DWORD WINAPI RemoteThread(LPVOID unused) {
             else if (!_stricmp(c, "peek")) DoPeek(a, cnt > 0 && cnt != 1 ? cnt : 64);
             else if (!_stricmp(c, "freeze")) FreezeSet(!_stricmp(a, "on") ? 1 : !_stricmp(a, "off") ? 0 : !g_freeze);
             else if (!_stricmp(c, "att")) DoAtt(lines[i]);
+            else if (!_stricmp(c, "prof")) { g_profOff = !_stricmp(a, "off"); RLog("prof: sampling profiler %s (with frames on)", g_profOff ? "off" : "on"); }
+            else if (!_stricmp(c, "budget")) { g_budgetOff = !_stricmp(a, "off"); RLog("budget: cloud / new thermal budgets %s", g_budgetOff ? "off" : "on"); }
             else if (!_stricmp(c, "frames")) { g_diag = _stricmp(a, "off") != 0; RLog("frames: statistics %s (postfx.log: every 10 s a summary, each frame over 30 ms with its phases and a profile)", g_diag ? "on" : "off"); }
             else if (!_stricmp(c, "ap")) DoAp(lines[i]);
             else if (!_stricmp(c, "stick")) DoStick(lines[i]);
@@ -1747,6 +2427,14 @@ void InstallPostFX(void) {
     r = DobbyHook(IdaAddrToRuntime(FN_PHYSICS), (dobby_dummy_func_t)PhysicsHook, (dobby_dummy_func_t*)&g_origPhysics);
     if (g_logf) { fprintf(g_logf, "postfx: physics hook (freeze) -> %d\n", r); fflush(g_logf); }
     InstallSortFix();
+    InstallMoveFix();
+    InstallDynCopyFix();
+    InstallThermalFix();
+    InstallTimers();
+    InstallGdiFlushFix();
+    InstallTexLoadTimer();
+    InstallRefreshPts();
+    InstallWorldPts();
     // ScenePre is not installed: instrumenting 0x73B59C crashes the game while loading a flight (see git log)
     CreateThread(NULL, 0, RemoteThread, NULL, 0, NULL);
 }

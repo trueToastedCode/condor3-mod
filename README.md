@@ -127,9 +127,21 @@ you, and back in when you turn, which showed as short freezes at a good frame ra
 far buildings smaller (`texmip`, they look the same there) and asks Windows to keep the buildings in GPU memory (`evict`).
 It also replaces the game's slow sorting of its distance lists (trees and objects per terrain tile, sorted again when they come
 into view) with a fast one. Measured on Oahu with the autopilot (60 fps, vsync): circling over Pearl City went from 35-45 frames
-over 30 ms per minute to none. What is left: about every 2.5 minutes the game's own landscape refresh (~140 ms, also without the
-mod), and a single late frame now and then when another program uses the GPU. `frames on` in `cmd.txt` logs the statistics
-(see [README_POSTFX.md](README_POSTFX.md#remote-control)).
+over 30 ms per minute to none. `frames on` in `cmd.txt` logs the statistics (see [README_POSTFX.md](README_POSTFX.md#remote-control)).
+
+**Smaller landscape refresh hitch:** every few kilometres the game rebuilds its terrain window around the glider in one frame
+(on Oahu 117-137 ms, a visible jerk). The mod makes the parts of it faster, without changing what is built: terrain buffers of the
+last refresh are reused instead of created anew, the 105 000 small terrain arrays are copied into the old ones instead of
+allocated and freed again, the copy itself uses the C runtime instead of the game's FPU loop, the lookup of existing thermals
+uses a hash table instead of a scan per thermal, and the middle-cloud texture copy no longer flushes GDI for every row. The work
+that only has to happen *soon* is spread over the next frames (~2 ms per frame): the first update of the new thermals, their
+clouds, and the full update of all ~3 000 thermals that the game forces after a refresh (new clouds at the edge of the refreshed
+area appear a few frames later). Measured on Oahu with the autopilot: the refresh frame went from 117-137 ms to 60-75 ms.
+
+**Airports:** an airport that comes into range cost ~400 ms in one frame (Kaneohe: D3DX computed the mip maps of a 2176x1920
+ground texture on the CPU, and its textures were read from the hard disk right then). Such textures now get their mip maps on the
+GPU, and at the start of a flight the landscape's airport textures are read into memory in the background (low priority, only
+when they are 64 MB or less together: Oahu 33 MB), so the game no longer waits for the disk there.
 
 ## Settings (all in `<Condor>\postfx\`, all of them can be edited while the game runs)
 
