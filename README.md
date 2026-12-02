@@ -115,6 +115,9 @@ If something does not work, ask Claude (or another AI assistant) with the error 
 - CPU: usage in total and per core (a core near 100 % while the others are low = the game waits on that one thread), clock.
   Windows has no CPU temperature or power reading without a kernel driver (which the mod does not install): they are shown when
   [HWiNFO](https://www.hwinfo.com) runs with "Shared Memory Support" switched on in its settings, else as `--`
+- RAM: in use / total, available (free memory plus Windows' file cache: what `mem_keep_gb` keeps; red below 1 GB), Condor's and
+  the autogen helper's own memory, and how much Windows reads from disk back into memory (page file and files mapped into memory;
+  red above 1 MB/s: if it is high while flying, memory is short and swapping makes the game stutter)
 
 **Remote control:** the mod can also be driven by text commands (freeze the glider, jump to saved spots, set the speed, a simple
 autopilot that flies straight or circles at a set speed, free camera, effect on/off, statistics), for example for exact comparison screenshots or automated tests: write them into `<Condor>\postfx\cmd.txt`, results go

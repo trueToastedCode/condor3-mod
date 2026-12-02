@@ -12,11 +12,15 @@
 //           "Processor Frequency" (what Task Manager shows). Temperature and power need a kernel driver, which the mod does not
 //           install: they come from HWiNFO's shared memory when HWiNFO runs with "Shared Memory Support" (else "--"); HWiNFO
 //           also fills in GPU values ADL does not give (other GPU makers).
+//   RAM     in use / total / available: GlobalMemoryStatusEx; Condor's private memory: GetProcessMemoryInfo; the 64-bit helper's:
+//           reported by the helper itself (32-bit calls stop at 4 GB); read from disk: "Memory\Pages Input/sec" x 4 KB.
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_4.h>
 #include <pdh.h>
+#define PSAPI_VERSION 2                                           // K32GetProcessMemoryInfo from kernel32
+#include <psapi.h>
 #ifndef PDH_CSTATUS_VALID_DATA
 #define PDH_CSTATUS_VALID_DATA 0x00000000L
 #define PDH_CSTATUS_NEW_DATA   0x00000001L
@@ -106,7 +110,7 @@ typedef PDH_STATUS (WINAPI* PdhCollectQueryDataFn)(PDH_HQUERY);
 typedef PDH_STATUS (WINAPI* PdhGetFormattedCounterValueFn)(PDH_HCOUNTER, DWORD, LPDWORD, PPDH_FMT_COUNTERVALUE);
 typedef PDH_STATUS (WINAPI* PdhGetFormattedCounterArrayAFn)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD, PPDH_FMT_COUNTERVALUE_ITEM_A);
 static PdhCollectQueryDataFn pCollect; static PdhGetFormattedCounterValueFn pValue; static PdhGetFormattedCounterArrayAFn pArray;
-static PDH_HQUERY g_q; static PDH_HCOUNTER g_cGpu, g_cVram, g_cPerf, g_cFreq;
+static PDH_HQUERY g_q; static PDH_HCOUNTER g_cGpu, g_cVram, g_cPerf, g_cFreq, g_cPaging;
 static void PdhInit(void) {
     HMODULE h = LoadLibraryA("pdh.dll"); PdhOpenQueryAFn pOpen; PdhAddEnglishCounterAFn pAdd;
     if (!h) return;
@@ -119,6 +123,7 @@ static void PdhInit(void) {
     if (pAdd(g_q, "\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &g_cVram) != ERROR_SUCCESS) g_cVram = NULL;
     if (pAdd(g_q, "\\Processor Information(_Total)\\% Processor Performance", 0, &g_cPerf) != ERROR_SUCCESS) g_cPerf = NULL;
     if (pAdd(g_q, "\\Processor Information(_Total)\\Processor Frequency", 0, &g_cFreq) != ERROR_SUCCESS) g_cFreq = NULL;
+    if (pAdd(g_q, "\\Memory\\Pages Input/sec", 0, &g_cPaging) != ERROR_SUCCESS) g_cPaging = NULL;   // pages read from disk (page file, mapped files)
     pCollect(g_q);
     OLog("perf overlay: performance counters: GPU engines %s, GPU memory %s, CPU clock %s", g_cGpu ? "yes" : "no", g_cVram ? "yes" : "no",
          g_cPerf && g_cFreq ? "yes" : "no");
@@ -164,6 +169,16 @@ static int CpuUsage(double* total, double* core) {                // percentages
     return n;
 }
 
+// ---- the autogen helper's private memory ------------------------------------------------------------------------------------
+// c3helper.exe is 64-bit and holds more than 4 GB: every way to ask from this 32-bit process (GetProcessMemoryInfo, the "Process"
+// counters, NtQueryInformationProcess through WOW64) stops at 4 GB, so the helper reports its own in the shared header.
+#ifdef ENABLE_AGSTREAM
+int AgStream_HelperMemMB(void);
+static double HelperPrivate(void) { int mb = AgStream_HelperMemMB(); return mb > 0 ? mb * 1048576.0 : -1; }   // bytes, -1 = none
+#else
+static double HelperPrivate(void) { return -1; }
+#endif
+
 // ---- HWiNFO shared memory ("Shared Memory Support" in HWiNFO's settings) ---------------------------------------------------------
 #pragma pack(push, 1)
 typedef struct { DWORD sig, ver, rev; int64_t poll; DWORD offSensor, sizeSensor, numSensor, offReading, sizeReading, numReading; } HwiHeader;
@@ -208,6 +223,7 @@ typedef struct {
     double fpsNow, fpsAvg, low1, low01, ftNow, ftMax;
     double gpuUse, gpuTemp, gpuHot, gpuClk, gpuMem, gpuPow, vramUsed, vramTotal, vramGame;
     double cpuUse, cpuGHz, cpuTemp, cpuPow, core[MAXCPU]; int ncore;
+    double ramUsed, ramTotal, ramAvail, ramGame, ramHelper, pagingMBs;
 } Stats;
 static int CmpDesc(const void* a, const void* b) { float x = *(const float*)a, y = *(const float*)b; return x < y ? 1 : x > y ? -1 : 0; }
 static void FrameStats(Stats* s, float* col, int ncol, double colMs) {   // col: per graph column the longest frame (newest right)
@@ -233,10 +249,17 @@ static void SensorStats(Stats* s) {
     AdlPmLog pm; HwiValues hw; double v;
     s->gpuUse = s->gpuTemp = s->gpuHot = s->gpuClk = s->gpuMem = s->gpuPow = s->vramUsed = s->vramGame = -1;
     s->cpuUse = s->cpuGHz = s->cpuTemp = s->cpuPow = -1; s->ncore = 0;
+    s->ramUsed = s->ramTotal = s->ramAvail = s->ramGame = s->ramHelper = s->pagingMBs = -1;
+    {   MEMORYSTATUSEX ms; PROCESS_MEMORY_COUNTERS_EX pc; ms.dwLength = sizeof ms;
+        if (GlobalMemoryStatusEx(&ms)) { s->ramTotal = (double)ms.ullTotalPhys; s->ramAvail = (double)ms.ullAvailPhys; s->ramUsed = s->ramTotal - s->ramAvail; }
+        pc.cb = sizeof pc;
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pc, sizeof pc)) s->ramGame = (double)pc.PrivateUsage;
+        s->ramHelper = HelperPrivate(); }
     if (g_q && pCollect(g_q) == ERROR_SUCCESS) {
         if ((v = PdhArray(g_cGpu, 0)) >= 0) s->gpuUse = v > 100 ? 100 : v;
         if ((v = PdhArray(g_cVram, 1)) >= 0) s->vramUsed = v;
         { double perf = PdhOne(g_cPerf), freq = PdhOne(g_cFreq); if (perf > 0 && freq > 0) s->cpuGHz = freq * perf / 100.0 / 1000.0; }
+        if ((v = PdhOne(g_cPaging)) >= 0) s->pagingMBs = v * 4096.0 / 1048576.0;
     }
     if (AdlRead(&pm)) {                                           // AMD: from the driver
         if (pm.s[PM_ACT_GFX].supported) s->gpuUse = pm.s[PM_ACT_GFX].value;
@@ -272,12 +295,13 @@ static void Seg(Pen* p, COLORREF c, const wchar_t* s) {           // a piece of 
 #define C_HEAD_F RGB(255, 210, 90)
 #define C_HEAD_G RGB(120, 230, 120)
 #define C_HEAD_C RGB(110, 200, 255)
+#define C_HEAD_R RGB(210, 150, 255)
 #define C_TEXT   RGB(235, 235, 235)
 #define C_DIM    RGB(150, 150, 150)
 static void Render(void) {
     static HDC dc; static HBITMAP bmp; static void* bits; static int bw, bh, fontPx; static HFONT font;
     Stats s; float col[1024]; wchar_t b1[32], b2[32], b3[32], b4[32], b5[32], line[256]; Pen p; SIZE ch;
-    int px = g_bbH > 0 ? g_bbH / 60 : 16, w, h, gh, gw, i, nl = 6, x0, y0, pad;
+    int px = g_bbH > 0 ? g_bbH / 60 : 16, w, h, gh, gw, i, nl = 8, x0, y0, pad;
     if (px < 13) px = 13; if (px > 30) px = 30;
     if (!dc) dc = CreateCompatibleDC(NULL);
     if (px != fontPx) {
@@ -351,6 +375,16 @@ static void Render(void) {
     Seg(&p, C_HEAD_C, L"    "); Seg(&p, C_DIM, L"cores");
     for (i = 0; i < s.ncore && i < 32; i++) { _snwprintf(line, 16, L" %3.0f", s.core[i]); Seg(&p, s.core[i] >= 90 ? RGB(255, 120, 90) : C_TEXT, line); }
     if (!s.ncore) Seg(&p, C_TEXT, L" --");
+    // RAM: in use / total, available (free memory + Windows' file cache: what mem_keep_gb in agstream.txt keeps), Condor and the
+    // autogen helper (private memory), and how much is read back from disk into memory (page file, mapped files)
+    p.x = x0; p.y += p.lh;
+    Seg(&p, C_HEAD_R, L"RAM "); Seg(&p, C_TEXT, Num(b1, s.ramUsed >= 0 ? s.ramUsed / 1073741824.0 : -1, L"%.1f"));
+    Seg(&p, C_DIM, L" / "); Seg(&p, C_TEXT, Num(b2, s.ramTotal >= 0 ? s.ramTotal / 1073741824.0 : -1, L"%.1f GB"));
+    Seg(&p, C_DIM, L"   available "); Seg(&p, s.ramAvail >= 0 && s.ramAvail < 1073741824.0 ? RGB(255, 120, 90) : C_TEXT, Num(b3, s.ramAvail >= 0 ? s.ramAvail / 1073741824.0 : -1, L"%.1f GB"));
+    p.x = x0; p.y += p.lh;
+    Seg(&p, C_HEAD_R, L"    "); Seg(&p, C_DIM, L"Condor "); Seg(&p, C_TEXT, Num(b1, s.ramGame >= 0 ? s.ramGame / 1073741824.0 : -1, L"%.1f GB"));
+    Seg(&p, C_DIM, L"   helper "); Seg(&p, C_TEXT, Num(b2, s.ramHelper >= 0 ? s.ramHelper / 1073741824.0 : -1, L"%.1f GB"));
+    Seg(&p, C_DIM, L"   read from disk "); Seg(&p, s.pagingMBs > 1 ? RGB(255, 120, 90) : C_TEXT, Num(b3, s.pagingMBs, L"%.1f MB/s"));
     // coverage -> premultiplied alpha, on a half transparent dark panel
     for (i = 0; i < w * h; i++) {
         uint8_t* q = (uint8_t*)bits + (size_t)i * 4; int a = q[0] > q[1] ? q[0] : q[1]; if (q[2] > a) a = q[2];

@@ -1103,6 +1103,8 @@ static void SendAhead(void) {
     if (C3h_Request(&g_cl, C3H_REQ_PREFETCH, (int)g_cx, (int)g_cy, NULL, 5000) == 0) g_aheadSent++;
 }
 
+static volatile LONG g_helperMemMB = -1; // the helper's own private memory in MB (it reports it in the shared header), -1 = none
+int AgStream_HelperMemMB(void) { return (int)g_helperMemMB; }   // for the performance overlay
 static volatile LONG g_streamBusy;       // the stream thread is in a round of work (FlightEnd waits for it)
 static DWORD WINAPI StreamThread(LPVOID unused) {
     (void)unused;
@@ -1111,6 +1113,7 @@ static DWORD WINAPI StreamThread(LPVOID unused) {
         InterlockedExchange(&g_streamBusy, 0);
         Sleep(g_state == 2 ? 15 : 200);
         InterlockedExchange(&g_streamBusy, 1);                                    // set before the state is read (see AgStream_FlightEnd)
+        if (g_cl.hd && g_state >= 1) g_helperMemMB = g_cl.hd->helper_private_mb ? (LONG)g_cl.hd->helper_private_mb : -1;
         if (g_state == 1) { int ok = OpenInHelper(); if (g_state == 1) g_state = ok ? 2 : -1; continue; }
         if (g_state != 2 || !g_haveGlider || !g_haveCam) continue;
         BuildTrees();
@@ -1227,6 +1230,7 @@ static void FlightEndPre(void* address, DobbyRegisterContext* rc) {
     for (i = 0; i < STAGE_BUF_N; i++) if (g_stageBuf[i]) { ID3D11Buffer_Release(g_stageBuf[i]); g_stageBuf[i] = NULL; }
     for (i = 0; i < STAGE_TEX_N; i++) if (g_stageTex[i].t) { ID3D11Texture2D_Release(g_stageTex[i].t); memset(&g_stageTex[i], 0, sizeof g_stageTex[i]); }
     if (g_layout) { ID3D11InputLayout_Release(g_layout); g_layout = NULL; }
+    g_helperMemMB = -1;
     if (g_cl.hd) C3h_Stop(&g_cl);
     g_lsDir[0] = 0; g_listPtr = 0; g_lsPtr = 0; g_zeroFor = 0; g_haveGlider = 0; g_haveCam = 0; g_uploads = 0;
     g_teardown = 0;
