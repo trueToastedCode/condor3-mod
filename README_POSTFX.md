@@ -29,7 +29,7 @@ Windows and under CrossOver, needs no network and no macOS accessibility permiss
   `scripts/autotest.sh cmd "freeze on" "att"` (writes the lines, waits until the game consumed them, then 1 s more).
 - **Line format:** `command [arg1] [arg2 ...]`, case-insensitive command names, numbers as plain decimals. Unknown commands are
   echoed and ignored. Lines are limited to 255 characters.
-- **Hotkeys** (no file needed): **Ctrl+Shift+F** = `freeze toggle`, **Ctrl+Shift+D** = `dump`, **Ctrl+Shift+A** = autopilot on/off. **F9** / **F8** / **F10** are the
+- **Hotkeys** (no file needed): **Ctrl+Shift+F** = `freeze toggle`, **Ctrl+Shift+D** = `dump`, **Ctrl+Shift+A** = autopilot on/off, **Ctrl+Shift+R** = `perf` (performance overlay). **F9** / **F8** / **F10** are the
   effect toggle, shader reload and frame capture (see above).
 - **Coordinates:** world positions are Condor's landscape metres: **x counts west, y north, z = altitude** (above sea level).
   Angles are degrees.
@@ -44,6 +44,7 @@ Windows and under CrossOver, needs no network and no macOS accessibility permiss
 | `windows` | logs every window of the game: handle, title, client size, screen position of the client area |
 | `ag` | autogen streaming statistics: chunks per LOD, textures, queue, memory pools, glider/camera position, resident triangles and draw calls, GPU memory of the streamed buildings (textures and buffers per LOD), frame-time histogram |
 | `frames on` / `frames off` | stutter statistics (off by default). In `postfx.log` every 10 s: frames, the average time of each phase of a frame (update = game loop and physics, scene = drawing the world on the CPU, hud, present = waiting for the GPU and the screen), how many frames took over 30 ms, draw calls, GPU memory in use against the budget Windows grants. Each frame over 30 ms with its phases, and a profile of where the game spent the time (sampled every 1 ms: `exe XXXXXX` = Condor.exe address). In `agstream.log` every 10 s a frame-time histogram and whether the glider moved as far as it should have (frames drawn without the simulation moving). Also every landscape refresh (`landscape refresh N ms:` its stages, terrain buffers, copies; `refresh frame`: the whole frame, clouds and thermal updates done or moved to later frames), world updates over 15 ms with their stages, and model texture loads over 5 ms. Native Windows only |
+| `perf on` / `perf off` / `perf` | performance overlay in the top left corner on / off / toggle (same as Ctrl+Shift+R): FPS, 1 % and 0.1 % lows, frame time and graph, GPU and CPU sensors (see the main README). Native Windows only (drawn in the Present detour) |
 | `prof off` / `prof on` | with `frames on`: switch the sampling profiler off / on again (on by default; for measuring without it) |
 | `budget off` / `budget on` | spreading of the refresh work over the next frames (new thermals, their clouds, the forced thermal updates) off / on (on by default; for comparisons) |
 | `atmo` | the atmosphere values the postfx reads from the terrain effect (view matrix row, camera position, fog, sun direction/colour, ambient) |

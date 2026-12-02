@@ -48,7 +48,7 @@ if(ENABLE_HANGAR_PREVIEW_FIX)
     list(APPEND D3DX_SOURCES src/patch_hangar_preview.c)
 endif()
 if(ENABLE_POSTFX)
-    list(APPEND D3DX_SOURCES src/postfx_core.c src/postfx_hook.c src/chpe_hook.c)
+    list(APPEND D3DX_SOURCES src/postfx_core.c src/postfx_hook.c src/chpe_hook.c src/perf_overlay.c)
 endif()
 if(ENABLE_AGSTREAM)
     # protocol + client of the 64-bit helper come from its repo (git submodule external/condor3-helper)
@@ -81,7 +81,7 @@ set_target_properties(d3dx_proxy PROPERTIES
 )
 
 target_include_directories(d3dx_proxy PRIVATE external/dobby-fork/include)
-target_link_libraries(d3dx_proxy PRIVATE dobby_static ws2_32 winmm)
+target_link_libraries(d3dx_proxy PRIVATE dobby_static ws2_32 winmm gdi32)
 target_link_options(d3dx_proxy PRIVATE -static-libgcc -static-libstdc++)
 
 # Eigenständiges Debug-Monitor-Tool: zeigt Live-Logs der injizierten Proxy-DLL an.

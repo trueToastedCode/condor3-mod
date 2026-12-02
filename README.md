@@ -103,6 +103,18 @@ If something does not work, ask Claude (or another AI assistant) with the error 
 | Ctrl+Shift+F | freeze the glider in place (look around, take screenshots); again to continue flying |
 | Ctrl+Shift+D | save the current position into `<Condor>\postfx\positions.txt` |
 | Ctrl+Shift+A | simple autopilot on/off: holds the current heading (wings level) and speed |
+| Ctrl+Shift+R | performance overlay on/off (top left, see below) |
+
+**Performance overlay** (Ctrl+Shift+R, or `perf on` in `cmd.txt`), updated twice a second:
+- frames: FPS now, average and the 1 % / 0.1 % lows (average frame rate of the slowest 1 % / 0.1 % of the frames, last 30 s),
+  frame time now and the longest in the last half second, and a graph of the last 5 s (one bar per pixel column, the longest
+  frame in it: green up to 20 ms, yellow up to 34 ms, red above; lines at 16.7 and 33.3 ms)
+- GPU: usage, temperature (and hot spot), power, core and memory clock, VRAM in use / total (and Condor's own share). Usage, clocks,
+  temperatures and power come from the AMD driver (ADL); with other graphics cards usage and VRAM come from Windows and the rest
+  from HWiNFO, if it runs
+- CPU: usage in total and per core (a core near 100 % while the others are low = the game waits on that one thread), clock.
+  Windows has no CPU temperature or power reading without a kernel driver (which the mod does not install): they are shown when
+  [HWiNFO](https://www.hwinfo.com) runs with "Shared Memory Support" switched on in its settings, else as `--`
 
 **Remote control:** the mod can also be driven by text commands (freeze the glider, jump to saved spots, set the speed, a simple
 autopilot that flies straight or circles at a set speed, free camera, effect on/off, statistics), for example for exact comparison screenshots or automated tests: write them into `<Condor>\postfx\cmd.txt`, results go

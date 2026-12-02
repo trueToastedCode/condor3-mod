@@ -23,6 +23,7 @@
 #include "debug_log.h"
 #include "postfx_core.h"
 #include "chpe_hook.h"
+#include "perf_overlay.h"
 
 #include <d3d11.h>
 #include <dxgi1_4.h>
@@ -994,6 +995,7 @@ static HRESULT STDMETHODCALLTYPE PresentHook(void* sc, UINT sync, UINT flags) {
     double b = PNow(), e; HRESULT hr;
     if (g_diag && !g_profThread) ProfStart();
     g_inPresent = 1;
+    PerfOv_Present(sc);                                          // performance overlay (Ctrl+Shift+R): frame time, hotkey, drawing
     hr = g_origPresent(sc, sync, flags);
     e = PNow(); FrameParts(b, e);
     g_inPresent = 0;
@@ -2378,6 +2380,7 @@ static DWORD WINAPI RemoteThread(LPVOID unused) {
             else if (!_stricmp(c, "peek")) DoPeek(a, cnt > 0 && cnt != 1 ? cnt : 64);
             else if (!_stricmp(c, "freeze")) FreezeSet(!_stricmp(a, "on") ? 1 : !_stricmp(a, "off") ? 0 : !g_freeze);
             else if (!_stricmp(c, "att")) DoAtt(lines[i]);
+            else if (!_stricmp(c, "perf")) PerfOv_Set(!_stricmp(a, "on") ? 1 : !_stricmp(a, "off") ? 0 : -1);
             else if (!_stricmp(c, "prof")) { g_profOff = !_stricmp(a, "off"); RLog("prof: sampling profiler %s (with frames on)", g_profOff ? "off" : "on"); }
             else if (!_stricmp(c, "budget")) { g_budgetOff = !_stricmp(a, "off"); RLog("budget: cloud / new thermal budgets %s", g_budgetOff ? "off" : "on"); }
             else if (!_stricmp(c, "frames")) { g_diag = _stricmp(a, "off") != 0; RLog("frames: statistics %s (postfx.log: every 10 s a summary, each frame over 30 ms with its phases and a profile)", g_diag ? "on" : "off"); }
@@ -2426,6 +2429,7 @@ void InstallPostFX(void) {
     (void)r; (void)target;
     r = DobbyHook(IdaAddrToRuntime(FN_PHYSICS), (dobby_dummy_func_t)PhysicsHook, (dobby_dummy_func_t*)&g_origPhysics);
     if (g_logf) { fprintf(g_logf, "postfx: physics hook (freeze) -> %d\n", r); fflush(g_logf); }
+    PerfOv_SetLog(g_logf);
     InstallSortFix();
     InstallMoveFix();
     InstallDynCopyFix();
