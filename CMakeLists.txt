@@ -81,7 +81,7 @@ set_target_properties(d3dx_proxy PROPERTIES
 )
 
 target_include_directories(d3dx_proxy PRIVATE external/dobby-fork/include)
-target_link_libraries(d3dx_proxy PRIVATE dobby_static ws2_32)
+target_link_libraries(d3dx_proxy PRIVATE dobby_static ws2_32 winmm)
 target_link_options(d3dx_proxy PRIVATE -static-libgcc -static-libstdc++)
 
 # Eigenständiges Debug-Monitor-Tool: zeigt Live-Logs der injizierten Proxy-DLL an.

@@ -25,6 +25,7 @@
 #include "chpe_hook.h"
 
 #include <d3d11.h>
+#include <dxgi1_4.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -110,8 +111,281 @@ static void ClearDsvHookBody(ID3D11DeviceContext* self, ID3D11DepthStencilView* 
     }
     g_origClear(self, dsv, flags, d, st);
 }
+// ---- frame phases (stutter diagnostics) --------------------------------------------------------------------------
+// One frame from the end of one Present to the end of the next: "update" = game loop until the scene starts (the first depth clear
+// of the frame; physics, weather, terrain refresh, ...), "scene" = draw calls of the world until the HUD hook (CPU side: the game's
+// draw code and the driver), "hud" = our post-processing + HUD + cockpit, "present" = IDXGISwapChain::Present (waits for the GPU
+// and the vsync slot: long when the GPU is behind). Frames over 30 ms are logged with their parts, every 10 s a summary.
+static double PNow(void) { static LARGE_INTEGER f; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart * 1000.0 / (double)f.QuadPart; }
+static double g_fpPrevEnd, g_fpScene, g_fpHud, g_fpPhys; static int g_fpSceneSeen, g_fpHudSeen;
+static double g_fpSum[5], g_fpSlowSum[5], g_fpT0; static unsigned g_fpN, g_fpSlowN, g_fpLog;
+typedef HRESULT (STDMETHODCALLTYPE* PresentFn)(void* sc, UINT sync, UINT flags);
+static PresentFn g_origPresent; static int g_presentHooked;
+static unsigned g_fpModels, g_fpParts, g_fpPartsMax; static double g_fpPartsSum;
+static BOOL Rd32(uintptr_t addr, uint32_t* out);
+static volatile int g_diag;                                    // `frames on`: frame statistics, draw call counting, profiler
+int PostFx_Diag(void) { return g_diag; }
+static unsigned g_dcFrame, g_dcFrameMax; static double g_dcSum;              // draw calls (counted by the hooks below)
+static double g_dcMs, g_dcMaxMs;
+static void DcSites(char* s, size_t n, unsigned frames);
+static void VramLine(char* s, size_t n) {                     // GPU memory in use / the OS budget for this process (DXGI 1.4)
+    uint32_t dev = 0; IDXGIDevice* dd = NULL; IDXGIAdapter* ad = NULL; IDXGIAdapter3* a3 = NULL; DXGI_QUERY_VIDEO_MEMORY_INFO li, nl;
+    static const GUID iidDxgiDevice = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+    static const GUID iidAdapter3 = {0x645967a4, 0x1392, 0x4310, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
+    s[0] = 0;
+    if (!Rd32((uintptr_t)IdaAddrToRuntime(ADDR_DEVICE_VAR), &dev) || !dev) return;
+    if (SUCCEEDED(IUnknown_QueryInterface((IUnknown*)(uintptr_t)dev, &iidDxgiDevice, (void**)&dd)) && SUCCEEDED(IDXGIDevice_GetAdapter(dd, &ad)) &&
+        SUCCEEDED(IUnknown_QueryInterface((IUnknown*)ad, &iidAdapter3, (void**)&a3)) &&
+        SUCCEEDED(IDXGIAdapter3_QueryVideoMemoryInfo(a3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &li)) &&
+        SUCCEEDED(IDXGIAdapter3_QueryVideoMemoryInfo(a3, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nl)))
+        _snprintf(s, n, "; VRAM %llu of %llu MB budget, shared %llu MB", (unsigned long long)(li.CurrentUsage >> 20),
+                  (unsigned long long)(li.Budget >> 20), (unsigned long long)(nl.CurrentUsage >> 20));
+    if (a3) IDXGIAdapter3_Release(a3);
+    if (ad) IDXGIAdapter_Release(ad);
+    if (dd) IDXGIDevice_Release(dd);
+}
+// ---- sampling profiler of the render thread (stutter diagnostics, only with `frames on`) -----------------------------
+// A thread wakes every ~1 ms; during the update and the scene (not in Present / HUD) it suspends the render thread, reads EIP and
+// the first return address into Condor.exe on its stack, and resumes it (no allocation, no lock while suspended). A frame whose
+// update or scene took > 25 ms logs its most frequent places: "exe XXXXXX" (in Condor.exe, IDA address), or "dll+offset <- exe
+// XXXXXX" (in a DLL, called from Condor.exe there).
+#define PROF_MAX 512
+static volatile DWORD g_profTid; static HANDLE g_profThread; static volatile int g_inPresent;
+static struct { uintptr_t eip, ret; int phase; } g_prof[PROF_MAX]; static volatile LONG g_profN;
+static uintptr_t g_exeLo, g_exeHi;
+static DWORD WINAPI ProfThread(LPVOID unused) {
+    CONTEXT cx; (void)unused;
+    timeBeginPeriod(1);
+    for (;;) {
+        int ph;
+        Sleep(1);
+        if (!g_diag) { Sleep(200); continue; }
+        if (!g_profThread || g_inPresent || g_fpHudSeen || g_profN >= PROF_MAX) continue;   // update (0) and scene (1)
+        ph = g_fpSceneSeen ? 1 : 0;
+        if (SuspendThread(g_profThread) == (DWORD)-1) continue;
+        memset(&cx, 0, sizeof cx); cx.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(g_profThread, &cx)) {
+            uintptr_t ret = 0, sp = cx.Esp; int k;
+            if (cx.Eip < g_exeLo || cx.Eip >= g_exeHi)                // in a DLL: the nearest return address into Condor.exe
+                for (k = 0; k < 256 && !ret; k++, sp += 4) {
+                    uintptr_t v; if (IsBadReadPtr((void*)sp, 4)) break;
+                    v = *(uintptr_t*)sp;
+                    if (v >= g_exeLo + 0x1000 && v < g_exeHi && *(uint8_t*)(v - 5) == 0xE8) ret = v;   // after a call rel32
+                    else if (v >= g_exeLo + 0x1000 && v < g_exeHi && (*(uint8_t*)(v - 3) == 0xFF || *(uint8_t*)(v - 2) == 0xFF || *(uint8_t*)(v - 6) == 0xFF)) ret = v;
+                }
+            g_prof[g_profN].eip = cx.Eip; g_prof[g_profN].ret = ret; g_prof[g_profN].phase = ph; g_profN++;
+        }
+        ResumeThread(g_profThread);
+    }
+    return 0;
+}
+static void ProfStart(void) {                                  // on the render thread, once
+    IMAGE_DOS_HEADER* d = (IMAGE_DOS_HEADER*)GetModuleHandleA(NULL); IMAGE_NT_HEADERS* nt;
+    if (g_profThread) return;
+    nt = (IMAGE_NT_HEADERS*)((uint8_t*)d + d->e_lfanew);
+    g_exeLo = (uintptr_t)d; g_exeHi = g_exeLo + nt->OptionalHeader.SizeOfImage;
+    g_profThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, GetCurrentThreadId());
+    if (g_profThread) CreateThread(NULL, 0, ProfThread, NULL, 0, NULL);
+}
+static void ProfReport1(int phase);
+static void ProfReport(double updateMs, double sceneMs) {      // render thread, end of a frame
+    if (updateMs > 25) ProfReport1(0);
+    if (sceneMs > 25) ProfReport1(1);
+    g_profN = 0;
+}
+static void ProfReport1(int phase) {
+    int n = g_profN, i, j, o = 0, m = 0; char s[700];
+    static struct { uintptr_t eip, ret; int c; } top[64]; int nt = 0;
+    for (i = 0; i < n; i++) m += g_prof[i].phase == phase;
+    if (m > 3 && g_logf) {
+        for (i = 0; i < n; i++) {                              // group by place: exe EIP (to 64 bytes) or DLL EIP (to 4 KB) + exe caller
+            uintptr_t e = g_prof[i].eip, r = g_prof[i].ret, key = (e >= g_exeLo && e < g_exeHi) ? (e & ~63u) : (e & ~4095u);
+            if (g_prof[i].phase != phase) continue;
+            for (j = 0; j < nt; j++) if (top[j].eip == key && top[j].ret == r) { top[j].c++; break; }
+            if (j == nt && nt < 64) { top[nt].eip = key; top[nt].ret = r; top[nt].c = 1; nt++; }
+        }
+        o = _snprintf(s, sizeof s, "  %s samples %d:", phase ? "scene" : "update", m);
+        for (j = 0; j < 6 && o < (int)sizeof s - 120; j++) {
+            int b = -1; char mod[MAX_PATH] = "?"; HMODULE hm;
+            for (i = 0; i < nt; i++) if (top[i].c && (b < 0 || top[i].c > top[b].c)) b = i;
+            if (b < 0) break;
+            if (top[b].eip >= g_exeLo && top[b].eip < g_exeHi) o += _snprintf(s + o, sizeof s - o, " %d x exe %06lx;", top[b].c, (unsigned long)(top[b].eip - g_exeLo + 0x400000));
+            else {
+                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)top[b].eip, &hm) && hm) {
+                    char* bs; GetModuleFileNameA(hm, mod, sizeof mod); bs = strrchr(mod, '\\'); if (bs) memmove(mod, bs + 1, strlen(bs));
+                    o += _snprintf(s + o, sizeof s - o, " %d x %s+%lx <- exe %06lx;", top[b].c, mod, (unsigned long)(top[b].eip - (uintptr_t)hm),
+                                   top[b].ret ? (unsigned long)(top[b].ret - g_exeLo + 0x400000) : 0UL);
+                } else o += _snprintf(s + o, sizeof s - o, " %d x %08lx <- exe %06lx;", top[b].c, (unsigned long)top[b].eip, top[b].ret ? (unsigned long)(top[b].ret - g_exeLo + 0x400000) : 0UL);
+            }
+            top[b].c = 0;
+        }
+        fprintf(g_logf, "%s\n", s); fflush(g_logf);
+    }
+}
+// ---- faster sorting of the game's distance lists ------------------------------------------------------------------
+// The game's list sort FUN_004B14C4 (EAX = TList, EDX = compare function) is a stable insertion sort that reads and writes every
+// element through TList.Get / TList.Put and compares through the function pointer (x87 CompareValue with an epsilon): O(n^2) when
+// many elements change place. Measured on Oahu: the per-tile object lists of FUN_0076EBEB (sorted back to front when the camera
+// moved > 10 m since the tile was last drawn, compare 0x76E20C: ascending float +0x30, epsilon 1) re-sort all at once when many
+// tiles come into view (a turn): 20-300 lists, 4 000-75 000 items, 20-90 ms in one frame. And every frame a ~3 100 element list
+// (compare 0x75CC10: ascending float +0x6C) costs a few ms. For these two compare functions the sort is replaced by a stable
+// merge sort of the float keys (same ascending order; equal keys keep their order); every other sort runs the original code.
+// TList: +4 element array, +8 count. Plain TLists (their Put has no side effect), so writing the array directly is the same.
+void* g_c3hSortOrig;                                            // Dobby trampoline to the original (used by the thunk below)
+static uintptr_t g_cmpTiles, g_cmpList;
+static volatile unsigned g_srtCalls, g_srtItems, g_srtFast;     // per frame (statistics for the slow-frame log)
+typedef struct { float k; uint32_t p; } SortKey;
+static void MergeKeys(SortKey* a, SortKey* t, int n) {          // stable, ascending
+    int w, i;
+    if (n <= 24) {                                              // small: insertion sort
+        for (i = 1; i < n; i++) { SortKey x = a[i]; int j = i; while (j > 0 && a[j - 1].k > x.k) { a[j] = a[j - 1]; j--; } a[j] = x; }
+        return;
+    }
+    for (w = 1; w < n; w *= 2) {
+        int lo;
+        for (lo = 0; lo < n; lo += 2 * w) {
+            int mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, l = lo, r = mid, o = lo;
+            while (l < mid && r < hi) t[o++] = a[r].k < a[l].k ? a[r++] : a[l++];
+            while (l < mid) t[o++] = a[l++];
+            while (r < hi) t[o++] = a[r++];
+        }
+        memcpy(a, t, (size_t)n * sizeof *a);
+    }
+}
+int __cdecl C3hFastSort(uint32_t list, uint32_t cmp) {          // 1 = done, 0 = let the original sort
+    int off, n, i, sorted = 1; uint32_t* arr; SortKey sk[1024], st[1024]; SortKey *k = sk, *t = st;
+    g_srtCalls++;
+    if (cmp == g_cmpTiles && g_cmpTiles) off = 0x30; else if (cmp == g_cmpList && g_cmpList) off = 0x6c; else return 0;
+    if (!list) return 0;
+    arr = *(uint32_t**)(uintptr_t)(list + 4); n = *(int*)(uintptr_t)(list + 8);
+    g_srtItems += n > 0 ? n : 0;
+    if (n < 2) return 1;
+    if (!arr || n > 1000000) return 0;
+    if (n > 1024) { k = malloc((size_t)n * 2 * sizeof *k); if (!k) return 0; t = k + n; }
+    for (i = 0; i < n; i++) { k[i].p = arr[i]; k[i].k = *(const float*)(uintptr_t)(arr[i] + off); if (i && k[i].k < k[i - 1].k) sorted = 0; }
+    if (!sorted) { MergeKeys(k, t, n); for (i = 0; i < n; i++) arr[i] = k[i].p; }
+    if (k != sk) free(k);
+    g_srtFast++;
+    return 1;
+}
+// EAX = list, EDX = compare (Delphi register convention): try the fast sort, else jump to the original with the registers intact
+__asm__(".text\n"
+        ".globl _C3hSortThunk\n"
+        "_C3hSortThunk:\n"
+        "    pushl %eax\n    pushl %edx\n"
+        "    pushl %edx\n    pushl %eax\n    call _C3hFastSort\n    addl $8, %esp\n"
+        "    testl %eax, %eax\n"
+        "    popl %edx\n    popl %eax\n"
+        "    jz 1f\n"
+        "    ret\n"
+        "1:  jmp *_g_c3hSortOrig\n");
+void C3hSortThunk(void);
+static void InstallSortFix(void) {
+    int r;
+    g_cmpTiles = (uintptr_t)IdaAddrToRuntime(0x0076E20C); g_cmpList = (uintptr_t)IdaAddrToRuntime(0x0075CC10);
+    r = DobbyHook(IdaAddrToRuntime(0x004B14C4), (dobby_dummy_func_t)C3hSortThunk, (dobby_dummy_func_t*)&g_c3hSortOrig);
+    if (r || !g_c3hSortOrig) g_cmpTiles = g_cmpList = 0;
+    if (g_logf) { fprintf(g_logf, "postfx: fast sort of the game's distance lists %s (%d)\n", r || !g_c3hSortOrig ? "NOT installed" : "installed", r); fflush(g_logf); }
+}
+static void SortReport(char* s, size_t n) { _snprintf(s, n, "; sorts %u (%u fast) of %u items", g_srtCalls, g_srtFast, g_srtItems); }
+static void SortReset(void) { g_srtCalls = g_srtItems = g_srtFast = 0; }
+static void FrameParts(double b, double e) {
+    if (g_fpPrevEnd && g_fpSceneSeen && g_fpHudSeen && g_fpScene >= g_fpPrevEnd && g_fpHud >= g_fpScene && b >= g_fpHud) {
+        double p[5]; int k;
+        p[0] = e - g_fpPrevEnd; p[1] = g_fpScene - g_fpPrevEnd; p[2] = g_fpHud - g_fpScene; p[3] = b - g_fpHud; p[4] = e - b;
+        if (p[0] < 5000) {
+            g_fpN++; for (k = 0; k < 5; k++) g_fpSum[k] += p[k];
+            g_fpPartsSum += g_fpParts; if (g_fpParts > g_fpPartsMax) g_fpPartsMax = g_fpParts;
+            g_dcSum += g_dcFrame; if (g_dcFrame > g_dcFrameMax) g_dcFrameMax = g_dcFrame;
+            if (p[0] > 30) {
+                g_fpSlowN++; for (k = 0; k < 5; k++) g_fpSlowSum[k] += p[k];
+                if (g_logf && g_diag && g_fpLog++ < 2000) { char so[600]; SortReport(so, sizeof so);
+                    fprintf(g_logf, "frame %.1f ms: update %.1f (physics %.1f), scene %.1f, hud %.1f, present %.1f; %u draw calls, %.1f ms in them (slowest %.1f)%s\n", p[0], p[1], g_fpPhys, p[2], p[3], p[4], g_dcFrame, g_dcMs, g_dcMaxMs, so); fflush(g_logf); }
+            }
+            if (g_diag) ProfReport(p[1], p[2]); else g_profN = 0;
+        }
+    }
+    if (!g_fpT0) g_fpT0 = e;
+    if (e - g_fpT0 > 10000 && g_fpN && g_logf && !g_diag) { g_fpN = g_fpSlowN = 0; memset(g_fpSum, 0, sizeof g_fpSum); memset(g_fpSlowSum, 0, sizeof g_fpSlowSum); g_fpT0 = e; g_dcSum = 0; g_dcFrameMax = 0; }
+    if (e - g_fpT0 > 10000 && g_fpN && g_logf) {
+        char vr[600]; VramLine(vr, 128);
+        {   size_t l = strlen(vr); strcpy(vr + l, "; draw sites/frame"); l = strlen(vr); DcSites(vr + l, sizeof vr - l, g_fpN); }
+        fprintf(g_logf, "frames 10 s: %u, avg ms update %.1f scene %.1f hud %.1f present %.1f; %u over 30 ms, their avg update %.1f scene %.1f hud %.1f present %.1f; draw calls avg %.0f max %u%s\n",
+                g_fpN, g_fpSum[1] / g_fpN, g_fpSum[2] / g_fpN, g_fpSum[3] / g_fpN, g_fpSum[4] / g_fpN, g_fpSlowN,
+                g_fpSlowN ? g_fpSlowSum[1] / g_fpSlowN : 0, g_fpSlowN ? g_fpSlowSum[2] / g_fpSlowN : 0, g_fpSlowN ? g_fpSlowSum[3] / g_fpSlowN : 0, g_fpSlowN ? g_fpSlowSum[4] / g_fpSlowN : 0,
+                g_dcSum / g_fpN, g_dcFrameMax, vr);
+        fflush(g_logf);
+        g_fpN = g_fpSlowN = 0; memset(g_fpSum, 0, sizeof g_fpSum); memset(g_fpSlowSum, 0, sizeof g_fpSlowSum); g_fpT0 = e;
+        g_fpPartsSum = 0; g_fpPartsMax = 0; g_dcSum = 0; g_dcFrameMax = 0;
+    }
+    g_fpPrevEnd = e; g_fpSceneSeen = g_fpHudSeen = 0; g_fpPhys = 0; g_dcFrame = 0; g_dcMs = g_dcMaxMs = 0; SortReset();
+}
+static HRESULT STDMETHODCALLTYPE PresentHook(void* sc, UINT sync, UINT flags) {
+    double b = PNow(), e; HRESULT hr;
+    if (g_diag && !g_profThread) ProfStart();
+    g_inPresent = 1;
+    hr = g_origPresent(sc, sync, flags);
+    e = PNow(); FrameParts(b, e);
+    g_inPresent = 0;
+    return hr;
+}
+// draw calls per frame by call site: ID3D11DeviceContext::DrawIndexed (12) and DrawIndexedInstanced (20) detoured (native Windows),
+// counted by the return address (= the game's draw code). Slow frames log their total; the 10 s summary the top call sites.
+typedef void (STDMETHODCALLTYPE* DrawIdxFn)(void* ctx, UINT n, UINT start, INT base);
+typedef void (STDMETHODCALLTYPE* DrawIdxInstFn)(void* ctx, UINT n, UINT inst, UINT start, INT base, UINT sinst);
+static DrawIdxFn g_origDrawIdx; static DrawIdxInstFn g_origDrawIdxInst; static int g_drawHooked;
+static struct { uintptr_t ret; unsigned n; } g_dcSite[48]; static int g_dcSites;
+static void DcCount(uintptr_t ret) {
+    int i; g_dcFrame++;
+    for (i = 0; i < g_dcSites; i++) if (g_dcSite[i].ret == ret) { g_dcSite[i].n++; return; }
+    if (g_dcSites < 48) { g_dcSite[g_dcSites].ret = ret; g_dcSite[g_dcSites].n = 1; g_dcSites++; }
+}
+static void STDMETHODCALLTYPE DrawIdxHook(void* ctx, UINT n, UINT start, INT base) {
+    double t = PNow(), d;
+    DcCount((uintptr_t)__builtin_return_address(0)); g_origDrawIdx(ctx, n, start, base);
+    d = PNow() - t; g_dcMs += d; if (d > g_dcMaxMs) g_dcMaxMs = d;
+}
+static void STDMETHODCALLTYPE DrawIdxInstHook(void* ctx, UINT n, UINT inst, UINT start, INT base, UINT sinst) {
+    double t = PNow(), d;
+    DcCount((uintptr_t)__builtin_return_address(0) | 1); g_origDrawIdxInst(ctx, n, inst, start, base, sinst);   // odd = instanced
+    d = PNow() - t; g_dcMs += d; if (d > g_dcMaxMs) g_dcMaxMs = d;
+}
+static void DcSites(char* s, size_t n, unsigned frames) {      // top call sites (IDA addresses), calls per frame
+    int i, j, o = 0; uintptr_t exe0 = (uintptr_t)IdaAddrToRuntime(0x400000);
+    s[0] = 0;
+    for (j = 0; j < 8; j++) {                                   // 8 largest
+        int best = -1;
+        for (i = 0; i < g_dcSites; i++) if (g_dcSite[i].n && (best < 0 || g_dcSite[i].n > g_dcSite[best].n)) best = i;
+        if (best < 0 || o > (int)n - 40) break;
+        o += _snprintf(s + o, n - o, " %06lx%s:%.0f", (unsigned long)((g_dcSite[best].ret & ~1u) - exe0 + 0x400000), g_dcSite[best].ret & 1 ? "i" : "",
+                       frames ? (double)g_dcSite[best].n / frames : 0);
+        g_dcSite[best].n = 0;
+    }
+    for (i = 0; i < g_dcSites; i++) g_dcSite[i].n = 0;
+}
+static int IsWine(void);
+static void HookDraws(ID3D11DeviceContext* ctx) {
+    void** vt; int r1, r2;
+    if (g_drawHooked || !ctx) return;
+    g_drawHooked = 1;
+    vt = *(void***)ctx;
+    if (IsWine() || Chpe_IsNativeCode(vt[12])) return;
+    r1 = DobbyHook(vt[12], (dobby_dummy_func_t)DrawIdxHook, (dobby_dummy_func_t*)&g_origDrawIdx);
+    r2 = DobbyHook(vt[20], (dobby_dummy_func_t)DrawIdxInstHook, (dobby_dummy_func_t*)&g_origDrawIdxInst);
+    if (g_logf) { fprintf(g_logf, "postfx: frame phases: draw call hooks %d %d\n", r1, r2); fflush(g_logf); }
+}
+static void HookPresent(void* swapChain) {                     // inline detour of the swap chain's Present (native Windows only)
+    void* target; int r;
+    if (g_presentHooked || !swapChain || IsBadReadPtr(swapChain, 4)) return;
+    g_presentHooked = 1;
+    target = (*(void***)swapChain)[8];
+    if (IsWine() || Chpe_IsNativeCode(target)) { if (g_logf) { fprintf(g_logf, "postfx: frame phases: Present not hooked (Wine / ARM)\n"); fflush(g_logf); } return; }
+    r = DobbyHook(target, (dobby_dummy_func_t)PresentHook, (dobby_dummy_func_t*)&g_origPresent);
+    if (g_logf) { fprintf(g_logf, "postfx: frame phases: Present hook %s (%p)\n", r == 0 && g_origPresent ? "OK" : "FAILED", target); fflush(g_logf); }
+}
 static void STDMETHODCALLTYPE ClearDsvHook(ID3D11DeviceContext* self, ID3D11DepthStencilView* dsv, UINT flags, FLOAT d, UINT8 st) {
     long outer = g_clearPass;
+    if (!g_fpSceneSeen) { g_fpScene = PNow(); g_fpSceneSeen = 1; }
     g_clearPass = 1;
     ClearDsvHookBody(self, dsv, flags, d, st);
     g_clearPass = outer;
@@ -656,6 +930,7 @@ static void HudPre(void* address, DobbyRegisterContext* rc) {
 
     int ovDrawn = g_ovDrawn;
     g_ovDrawn = 0;
+    if (!g_fpHudSeen) { g_fpHud = PNow(); g_fpHudSeen = 1; }
     if (g_dead) return;
     g_frames++;
     FreezeFrame();                       // Ctrl+Shift+F freeze toggle, pending `att` (main thread)
@@ -678,10 +953,12 @@ static void HudPre(void* address, DobbyRegisterContext* rc) {
     if (!Rd32(mgr + MGR_OFF_INDEX, &idx) || !Rd32(mgr + MGR_OFF_ITEMS, &arr) || !arr) { Diag("postfx: manager layout (mgr=%08x)", mgr); return; }
     if (!Rd32(arr + idx * 4, &item) || !item) { Diag("postfx: no item (arr=%08x idx=%u)", arr, idx); return; }
     if (!Rd32(item + ITEM_OFF_COLOR, &color) || !Rd32(item + ITEM_OFF_DEPTH, &depth) || !Rd32(item + ITEM_OFF_RTV, &rtv)) return;
+    if (!g_presentHooked) { uint32_t sc = 0; if (Rd32(item + 0x14, &sc) && sc) HookPresent((void*)(uintptr_t)sc); }
     Diag("postfx: dev=%08x ctx=%08x item=%08x color=%08x depth=%08x rtv=%08x", dev, ctx, item, color, depth, rtv);
     if (!color || !depth || !rtv) return;
     g_mainDepth = (ID3D11Texture2D*)(uintptr_t)depth;
     HookClear((ID3D11DeviceContext*)(uintptr_t)ctx);
+    if (g_diag) HookDraws((ID3D11DeviceContext*)(uintptr_t)ctx);
     if (!ReadProjection(&cam)) { Diag("postfx: projection rejected"); return; }
     cam.time = (float)(GetTickCount() % 3600000u) / 1000.0f;
     memset(cam.view, 0, sizeof cam.view);
@@ -936,7 +1213,7 @@ static void ApBeforePhysics(uint32_t o, int frozen);           // speed / autopi
 static void PhysicsHook(void) {
     uint32_t o = GliderObj();
     if (o) ApBeforePhysics(o, g_freeze);
-    if (!g_freeze) { g_origPhysics(); return; }
+    if (!g_freeze) { double t = PNow(); g_origPhysics(); g_fpPhys += PNow() - t; return; }
     if (o) DeriveFromState(o);
 }
 // current attitude from the matrix rows (degrees): yaw = compass heading of the nose, pitch = nose up, roll = right wing down
@@ -963,6 +1240,7 @@ static void AttApply(uint32_t o, float pitchD, float rollD, float yawD) {    // 
     DeriveFromState(o);
     DelphiCall((uintptr_t)IdaAddrToRuntime(FN_MAT_QUAT), o + 0x5cc, o + 0x6a4, 0);
 }
+int PostFx_Frozen(void) { return g_freeze; }                   // for the frame pacing statistics (agstream.c)
 static void FreezeSet(int on) {
     g_freeze = on;
     RLog("freeze: %s (physics %s)", on ? "on" : "off", on ? "stopped, glider holds its place" : "running");
@@ -1422,6 +1700,7 @@ static DWORD WINAPI RemoteThread(LPVOID unused) {
             else if (!_stricmp(c, "peek")) DoPeek(a, cnt > 0 && cnt != 1 ? cnt : 64);
             else if (!_stricmp(c, "freeze")) FreezeSet(!_stricmp(a, "on") ? 1 : !_stricmp(a, "off") ? 0 : !g_freeze);
             else if (!_stricmp(c, "att")) DoAtt(lines[i]);
+            else if (!_stricmp(c, "frames")) { g_diag = _stricmp(a, "off") != 0; RLog("frames: statistics %s (postfx.log: every 10 s a summary, each frame over 30 ms with its phases and a profile)", g_diag ? "on" : "off"); }
             else if (!_stricmp(c, "ap")) DoAp(lines[i]);
             else if (!_stricmp(c, "stick")) DoStick(lines[i]);
             else if (!_stricmp(c, "speed")) { float kmh = 0; sscanf(lines[i], "%*s %f", &kmh); if (kmh > 0 && kmh < 400) { g_speedSet = kmh; if (g_apOn) g_apKmh = kmh; } else RLog("speed: usage speed KMH (indicated airspeed)"); }
@@ -1467,6 +1746,7 @@ void InstallPostFX(void) {
     (void)r; (void)target;
     r = DobbyHook(IdaAddrToRuntime(FN_PHYSICS), (dobby_dummy_func_t)PhysicsHook, (dobby_dummy_func_t*)&g_origPhysics);
     if (g_logf) { fprintf(g_logf, "postfx: physics hook (freeze) -> %d\n", r); fflush(g_logf); }
+    InstallSortFix();
     // ScenePre is not installed: instrumenting 0x73B59C crashes the game while loading a flight (see git log)
     CreateThread(NULL, 0, RemoteThread, NULL, 0, NULL);
 }

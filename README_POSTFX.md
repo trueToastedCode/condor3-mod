@@ -42,7 +42,8 @@ Windows and under CrossOver, needs no network and no macOS accessibility permiss
 |---|---|
 | `state` | logs `state: status='<game status text>' flying=0/1 frames=N postfx=on/off core=ready/none`, then the game's windows. `flying=1` means frames are being rendered (a flight is running and not paused); `status` is the game's current loading/status message |
 | `windows` | logs every window of the game: handle, title, client size, screen position of the client area |
-| `ag` | autogen streaming statistics: chunks per LOD, textures, queue, memory pools, glider/camera position, resident triangles and draw calls, frame-time histogram |
+| `ag` | autogen streaming statistics: chunks per LOD, textures, queue, memory pools, glider/camera position, resident triangles and draw calls, GPU memory of the streamed buildings (textures and buffers per LOD), frame-time histogram |
+| `frames on` / `frames off` | stutter statistics (off by default). In `postfx.log` every 10 s: frames, the average time of each phase of a frame (update = game loop and physics, scene = drawing the world on the CPU, hud, present = waiting for the GPU and the screen), how many frames took over 30 ms, draw calls, GPU memory in use against the budget Windows grants. Each frame over 30 ms with its phases, and a profile of where the game spent the time (sampled every 1 ms: `exe XXXXXX` = Condor.exe address). In `agstream.log` every 10 s a frame-time histogram and whether the glider moved as far as it should have (frames drawn without the simulation moving). Native Windows only |
 | `atmo` | the atmosphere values the postfx reads from the terrain effect (view matrix row, camera position, fog, sun direction/colour, ambient) |
 | `vm` | summary of the game's 32-bit address space: committed image / mapped / private memory, reserved, free, largest free block, allocation size histogram |
 | `vm auto 1` / `vm auto 0` | log the `vm` summary every ~10 s / stop it |
@@ -160,6 +161,10 @@ world matrix (rows right, up, forward, position).
 | `scripts/flytest.sh [views]` | starts a flight, then visits the positions of a views file and takes a screenshot per line |
 | `scripts/viewshots.sh views [wait_s]` | the same for a flight that is already running |
 | `scripts/tune.sh name value ...` | live picture settings (`tune.txt`) |
+
+On Windows: `scripts\autotest.ps1` (`launch`, `startflight`, `cmd "line" ...`, `log`, `shot`; set `$env:CONDOR_DIR`), and
+`scripts\stutterflight.ps1 [-Restart] [-Tag NAME]`: a repeatable 4-minute autopilot flight over Oahu (straight from Wheeler towards
+Pearl City, a circle, straight back) with `frames on`; it writes the statistics of the flight to `postfx\stutter_NAME.txt`.
 
 ### Examples
 Look at a spot from above without flying, then continue:

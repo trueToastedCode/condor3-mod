@@ -121,6 +121,16 @@ The helper (64-bit) also keeps what it reads in its own
 memory, as much as the machine can spare: it always leaves a reserve (a fifth of the RAM, at least 2.5 GB) for the game and Windows
 and gives memory back as soon as other programs need it.
 
+**Smooth turns:** a city in 3D takes a lot of GPU memory. When a process gets close to what Windows grants it (and other programs
+like a browser also use the graphics card), Windows moves what was not drawn for a while out of GPU memory, everything behind
+you, and back in when you turn, which showed as short freezes at a good frame rate. The mod therefore loads the textures of
+far buildings smaller (`texmip`, they look the same there) and asks Windows to keep the buildings in GPU memory (`evict`).
+It also replaces the game's slow sorting of its distance lists (trees and objects per terrain tile, sorted again when they come
+into view) with a fast one. Measured on Oahu with the autopilot (60 fps, vsync): circling over Pearl City went from 35-45 frames
+over 30 ms per minute to none. What is left: about every 2.5 minutes the game's own landscape refresh (~140 ms, also without the
+mod), and a single late frame now and then when another program uses the GPU. `frames on` in `cmd.txt` logs the statistics
+(see [README_POSTFX.md](README_POSTFX.md#remote-control)).
+
 ## Settings (all in `<Condor>\postfx\`, all of them can be edited while the game runs)
 
 **`agstream.txt` - how much 3D detail where** (autogen streaming). Written with explanations on the first start; delete it to get
@@ -138,6 +148,8 @@ the defaults back. Distances are metres from the camera.
 | `cache_dir` | (empty) | where the cache files of big landscapes go: empty = `<Condor>\postfx`, else a folder (e.g. on a fast SSD when Condor is on a hard disk); an own folder `agcache` is made in it, nothing else there is touched. Changing it deletes the cache at the old place (it is made again as you fly) |
 | `cache_fine_km`, `cache_keep_km` | 30, 60 | big landscapes, cache files: the finest levels are deleted farther than this from the camera, everything farther than the second value (read at the start of a flight; never closer than `range` + 5 km) |
 | `cache_gb`, `cache_min_free_gb` | 200, 20 | last resort for the cache files: at most this much for all landscapes, at least this much free on the disk (least recently flown landscape first, then the farthest tiles) |
+| `texmip1`, `texmip2`, `texmip3` | 1, 2, 2 | textures of farther buildings (coarser levels) are loaded without their N finest mip levels: 1 = a quarter of the GPU memory, 2 = a sixteenth; at that distance they look the same. 0 = full size (more GPU memory, see below) |
+| `evict` | 2 | how strongly Windows should keep the buildings in GPU memory: 2 = maximum (default), 1 = high, 0 = normal |
 | `enable` | 1 | 0 = Condor loads the 3D buildings itself as without the mod (needs a restart; big landscapes may then not fit in memory) |
 
 **`tune.txt` - the picture.** One `name value` per line; the names and their defaults are the `//@tune` lines at the top of

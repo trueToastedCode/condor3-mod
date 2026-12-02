@@ -102,6 +102,35 @@ static volatile LONG g_stMask;             // what the stream thread did since t
 static double g_ppTotal;
 static unsigned g_winFrames; static double g_winMs, g_fps;   // frames per second over ~3 s windows                   // streaming time two ticks back
 static double Now(void) { static LARGE_INTEGER f; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart * 1000.0 / (double)f.QuadPart; }
+// Frame pacing: a "micro stutter" at a good average fps is either a single long frame (hidden in an fps average) or frames that
+// are drawn on time while the simulation did not move (or moved double next frame). Per frame: the frame time and how far the glider
+// moved, expressed as milliseconds of flight at its speed ("sim ms"). Logged: every 10 s a histogram, and each odd frame.
+int PostFx_Frozen(void); int PostFx_Diag(void);                  // `frames on` switches this log on
+static unsigned g_hN, g_hB[6], g_hStall, g_hJump, g_hLog; static double g_hMax, g_hT0, g_hSum, g_hSim[2]; static double g_hp[3]; static int g_hHave;
+static void FramePacing(double dt, uint32_t o) {
+    const double* pos; const float* v; double d, sp, sim, t = 0; int k;
+    if (!o || !Ok(o + 0x6d8, 0x30)) { g_hHave = 0; return; }
+    pos = (const double*)(uintptr_t)(o + 0x6d8); v = (const float*)(uintptr_t)(o + 0x6f0);
+    sp = sqrt((double)v[0] * v[0] + (double)v[1] * v[1] + (double)v[2] * v[2]);
+    d = sqrt((pos[0] - g_hp[0]) * (pos[0] - g_hp[0]) + (pos[1] - g_hp[1]) * (pos[1] - g_hp[1]) + (pos[2] - g_hp[2]) * (pos[2] - g_hp[2]));
+    if (g_hHave && dt > 0 && dt < 5000 && sp > 5 && !PostFx_Frozen() && d < sp * 2 + 20) {
+        sim = d / sp * 1000.0;
+        g_hN++; g_hSum += dt; if (dt > g_hMax) g_hMax = dt;
+        k = dt < 20 ? 0 : dt < 25 ? 1 : dt < 33.4 ? 2 : dt < 50 ? 3 : dt < 100 ? 4 : 5; g_hB[k]++;
+        if (sim < 0.25 * dt && dt < 100) { g_hStall++; if (PostFx_Diag() && g_hLog++ < 400) ALog("pacing: frame %.1f ms drawn, but the glider moved only %.1f ms worth (%.2f m at %.1f m/s)", dt, sim, d, sp); }
+        else if (sim > 1.8 * dt + 8) { g_hJump++; if (PostFx_Diag() && g_hLog++ < 400) ALog("pacing: frame %.1f ms, the glider moved %.1f ms worth (catch-up)", dt, sim); }
+        g_hSim[0] += sim; g_hSim[1] += dt;
+    }
+    g_hp[0] = pos[0]; g_hp[1] = pos[1]; g_hp[2] = pos[2]; g_hHave = 1;
+    t = Now();
+    if (!g_hT0) g_hT0 = t;
+    if (t - g_hT0 > 10000) {
+        if (g_hN && PostFx_Diag()) ALog("pacing 10 s: %u frames, avg %.1f ms (%.0f fps), max %.1f ms; <20 ms %u, 20-25 %u, 25-33 %u, 33-50 %u, 50-100 %u, >100 %u; "
+                       "sim stalls %u, catch-ups %u; sim/real %.3f", g_hN, g_hSum / g_hN, 1000.0 * g_hN / g_hSum, g_hMax, g_hB[0], g_hB[1], g_hB[2],
+                       g_hB[3], g_hB[4], g_hB[5], g_hStall, g_hJump, g_hSim[1] > 0 ? g_hSim[0] / g_hSim[1] : 0);
+        g_hN = g_hStall = g_hJump = 0; memset(g_hB, 0, sizeof g_hB); g_hMax = g_hSum = 0; g_hSim[0] = g_hSim[1] = 0; g_hT0 = t;
+    }
+}
 #define TSTART double _t0 = Now()
 #define TADD(k) do { double _t1 = Now(); g_tf[k] += _t1 - _t0; _t0 = _t1; } while (0)
 
@@ -118,11 +147,16 @@ static float g_levelDist[32];                                    // mode 2: expo
 static float g_blobs = 15000.0f;                                 // mode 2: generated levels only beyond this (tiles with a coarse real level)
 static float g_full = 2000.0f, g_blob1 = 5000.0f, g_blob2 = 12000.0f;   // mode 2, landscapes without detail sets
 static float g_ahead = 2000.0f;                                  // big landscapes: the helper loads what is wanted this much closer ahead (0 = off)
+static int   g_texSkip[C3H_MAX_LOD] = { 0, 1, 2, 2 };            // texmipN: finest mip levels left out for textures of LOD N (farther = coarser)
+// Windows trims GPU memory a process has not used for a while (also below its budget, balancing against other programs): the
+// chunks behind the camera were moved out and paged back in when turning (50-370 ms stalls). Streamed textures and buffers are
+// created with the highest eviction priority (trimmed last). Key `evict`: 0 = normal, 1 = high, 2 = maximum (default).
+static UINT  g_evictPrio = 0xC8000000u;                          // DXGI_RESOURCE_PRIORITY_MAXIMUM
 static float g_cacheFineKm = 30, g_cacheKeepKm = 60, g_cacheGb = 200, g_cacheMinFreeGb = 20;   // read by the helper (kept here for the file)
 static char  g_cacheDirCfg[MAX_PATH];                            // cache_dir (read by the helper; empty = <Condor>\postfx)
 static int   g_cfgMarker;                                        // the file is our documented template
 static FILETIME g_cfgTime;
-#define CFG_MARKER "# agstream.txt v5"                         // a new version rewrites the file (keeping the values) with the new keys
+#define CFG_MARKER "# agstream.txt v6"                         // a new version rewrites the file (keeping the values) with the new keys
 static void ConfigPath(char* p, size_t n) { _snprintf(p, n, "%s\\postfx\\agstream.txt", g_gameDir); }
 static void LoadConfig(void) {
     char p[MAX_PATH], line[256]; FILE* f; WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -161,6 +195,8 @@ static void LoadConfig(void) {
         else if (!_stricmp(k, "range")) g_range = v;
         else if (!_stricmp(k, "budget")) g_budgetMs = v;
         else if (!_stricmp(k, "ahead")) g_ahead = v;
+        else if (!_stricmp(k, "evict")) g_evictPrio = v >= 2 ? 0xC8000000u : v >= 1 ? 0xA0000000u : 0x78000000u;
+        else if (!_strnicmp(k, "texmip", 6) && k[6] >= '0' && k[6] < '0' + C3H_MAX_LOD && !k[7]) g_texSkip[k[6] - '0'] = (int)v < 0 ? 0 : (int)v > 4 ? 4 : (int)v;
         else if (!_stricmp(k, "cache_fine_km")) g_cacheFineKm = v;
         else if (!_stricmp(k, "cache_keep_km")) g_cacheKeepKm = v;
         else if (!_stricmp(k, "cache_gb")) g_cacheGb = v;
@@ -195,8 +231,11 @@ static void WriteConfigTemplate(void) {
     fprintf(f, "# Other\n"
                "budget %.1f        # milliseconds of streaming work per frame on the render thread (textures, 4 MB buffer pieces)\n"
                "ahead %.0f        # big landscapes: the helper loads into memory what will be wanted when the camera is this much closer (m, 0 = off)\n"
+               "texmip1 %d         # textures of farther chunks (coarser levels 1, 2, 3) without their N finest mip levels: 1 = a quarter\n"
+               "texmip2 %d         # of the GPU memory, 2 = a sixteenth. They look the same at that distance; too much GPU memory makes\n"
+               "texmip3 %d         # Windows move textures in and out of it, which stutters when you turn (0 = full size)\n"
                "lodmode %d         # 2 = distances above, 1 = screen-space error ('tol' pixels), 0 = old fixed ranges r0 r1 r2\n"
-               "tol %.1f\n\n", g_budgetMs, g_ahead, g_lodMode, g_tolPx);
+               "tol %.1f\n\n", g_budgetMs, g_ahead, g_texSkip[1], g_texSkip[2], g_texSkip[3], g_lodMode, g_tolPx);
     fprintf(f, "# Cache files of big landscapes (in an \"agcache\" folder, by c3helper.exe; these lines are read when a flight starts). The finest levels\n"
                "# (L19, L20) are about 90 %% of it. While flying, they are deleted for the area farther than cache_fine_km from the camera, everything\n"
                "# farther than cache_keep_km (both stay at least 5 km beyond 'range'); coming back, the area is prepared again. Last resorts:\n"
@@ -381,7 +420,7 @@ typedef struct { ID3D11Texture2D* tex; ID3D11ShaderResourceView* srv; uint32_t w
 static PoolTex g_pool[96]; static int g_npool; static uint32_t g_poolBytes, g_texCreated, g_texReused, g_texSlowLog;
 #define POOL_MAX_BYTES (96u << 20)
 
-typedef struct { uint32_t w, h, mips, fmt, bytes; D3D11_SUBRESOURCE_DATA sd[16]; } DdsInfo;
+typedef struct { uint32_t w, h, mips, fmt, bytes, ow, oh; D3D11_SUBRESOURCE_DATA sd[16]; } DdsInfo;
 static int ParseDds(const uint8_t* d, uint32_t n, DdsInfo* di) {
     uint32_t pf, fourcc, bits, i, sw, sh; int bs = 0; size_t off = 128;
     if (n < 128 || memcmp(d, "DDS ", 4)) return 0;
@@ -397,7 +436,7 @@ static int ParseDds(const uint8_t* d, uint32_t n, DdsInfo* di) {
     // Native landscapes have such textures (1024x942, 2550x1472, ...; and the helper's coarser LODs halve sizes). The data is whole
     // 4x4 blocks anyway, so the texture is created rounded up to 4: same blocks, same bytes. Lower levels only as long as their
     // block layout stays the same as the file's.
-    sw = di->w; sh = di->h;
+    sw = di->w; sh = di->h; di->ow = sw; di->oh = sh;
     if (bs) { di->w = (sw + 3) & ~3u; di->h = (sh + 3) & ~3u; }
     for (i = 0; i < di->mips; i++) {
         uint32_t mw = sw >> i, mh = sh >> i, aw = di->w >> i, ah = di->h >> i; size_t sz;
@@ -411,16 +450,35 @@ static int ParseDds(const uint8_t* d, uint32_t n, DdsInfo* di) {
     di->bytes = (uint32_t)(off - 128);
     return di->mips > 0;
 }
+// The texture of a far chunk does not need its finest levels: at 6-15 km a 2048 atlas page covers a few pixels per building.
+// Without its `skip` finest mips (already in the file) it takes 1/4 (skip 1) or 1/16 (skip 2) of the GPU memory and looks the
+// same. Never below 64 texels; the lower levels keep the block layout rule of ParseDds.
+static void DdsSkipMips(DdsInfo* di, int skip) {
+    uint32_t i, W, H, n; int bc = di->fmt != DXGI_FORMAT_B8G8R8A8_UNORM;
+    while (skip > 0 && (di->mips <= (uint32_t)skip || (di->ow >> skip) < 64 || (di->oh >> skip) < 64)) skip--;
+    if (skip <= 0) return;
+    W = di->ow >> skip; H = di->oh >> skip;
+    if (bc) { W = (W + 3) & ~3u; H = (H + 3) & ~3u; }
+    n = di->mips - (uint32_t)skip;
+    for (i = 0; i < n; i++) {
+        uint32_t mw = di->ow >> (i + skip), mh = di->oh >> (i + skip), aw = W >> i, ah = H >> i;
+        if (!mw) mw = 1; if (!mh) mh = 1; if (!aw) aw = 1; if (!ah) ah = 1;
+        if (bc && i > 0 && ((mw + 3) / 4 != (aw + 3) / 4 || (mh + 3) / 4 != (ah + 3) / 4)) { n = i; break; }
+        di->sd[i] = di->sd[i + skip];
+    }
+    di->w = W; di->h = H; di->mips = n;
+}
 static void TexToPool(ID3D11Texture2D* tex, ID3D11ShaderResourceView* srv);
 static int g_texBusy;                      // TexAcquire: nothing done, staging busy
 static char g_texErr[160];                 // TexAcquire: why it failed (when not busy)
-static ID3D11ShaderResourceView* TexAcquire(const uint8_t* d, uint32_t n, ID3D11Texture2D** outTex) {
+static ID3D11ShaderResourceView* TexAcquire(const uint8_t* d, uint32_t n, ID3D11Texture2D** outTex, int skip) {
     DdsInfo di; int i; ID3D11Device* dev = (ID3D11Device*)(uintptr_t)RD(G(VAR_DEVICE));
     ID3D11DeviceContext* ctx = (ID3D11DeviceContext*)(uintptr_t)RD(G(VAR_CONTEXT));
     D3D11_TEXTURE2D_DESC td; ID3D11Texture2D* tex = NULL; ID3D11ShaderResourceView* srv = NULL;
     *outTex = NULL;
     if (!dev || !ctx) { g_texBusy = 1; return NULL; }
     if (!ParseDds(d, n, &di)) { _snprintf(g_texErr, sizeof g_texErr, "not a DDS we can read (%u bytes)", n); return NULL; }
+    DdsSkipMips(&di, skip);
     for (i = g_npool - 1; i >= 0; i--) {
         PoolTex* p = &g_pool[i];
         if (p->w == di.w && p->h == di.h && p->mips == di.mips && p->fmt == di.fmt) {
@@ -443,6 +501,7 @@ static ID3D11ShaderResourceView* TexAcquire(const uint8_t* d, uint32_t n, ID3D11
         if (FAILED(hr = ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource*)tex, NULL, &srv))) {
             _snprintf(g_texErr, sizeof g_texErr, "CreateShaderResourceView %ux%u format %u: %08lx", di.w, di.h, di.fmt, (unsigned long)hr); ID3D11Texture2D_Release(tex); return NULL; }
         g_texCreated++;
+        ID3D11Texture2D_SetEvictionPriority(tex, g_evictPrio);
         if (!UploadTexture(tex, di.w, di.h, di.mips, di.fmt, di.sd)) { TexToPool(tex, srv); g_texBusy = 1; return NULL; }   // filled later
         t2 = Now();
         if (Now() - t0 > 4 && g_texSlowLog < 30) { g_texSlowLog++; ALog("texture %ux%u: create %.1f ms, upload %.1f ms, view %.1f ms (staging new %u waits %u)", di.w, di.h, t1 - t0, t2 - t1, Now() - t2, g_stageNew, g_stageWaits); } }
@@ -492,6 +551,7 @@ static ID3D11Buffer* BufGet(uint32_t bind, uint32_t bytes) {      // pooled or n
         D3D11_BUFFER_DESC bd; memset(&bd, 0, sizeof bd);
         bd.ByteWidth = sz; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = bind;
         if (FAILED(ID3D11Device_CreateBuffer(dev, &bd, NULL, &b))) return NULL;
+        ID3D11Buffer_SetEvictionPriority(b, g_evictPrio);
         g_bufCreated++;
     }
     return b;
@@ -688,7 +748,7 @@ static int StageJob(Job* j, uint32_t list) {
             for (k = 0; k < j->ntex; k++) if (j->tex[k].key == key) break;
             if (k == j->ntex) { g_texMissing++; JobDrop(j); return -1; }
             g_texBusy = 0;
-            t->srv = TexAcquire(j->tex[k].dds, j->tex[k].size, &t->tex); t->lastUse = g_ticks;
+            t->srv = TexAcquire(j->tex[k].dds, j->tex[k].size, &t->tex, g_texSkip[j->lod < C3H_MAX_LOD ? j->lod : C3H_MAX_LOD - 1]); t->lastUse = g_ticks;
             g_tf[T_TEX] += Now() - t0;
             if (!t->srv && g_texBusy) return 2;                 // staging textures busy: next frame
             if (t->srv) g_texHave[key] = 1;
@@ -816,8 +876,9 @@ static void FrameTiming(double t) {
 }
 
 void AgStream_FrameTick(void) {
-    uint32_t ag, list, gl; int done = 0, c, steps = 0; double tick0 = Now();
+    uint32_t ag, list, gl; int done = 0, c, steps = 0; double tick0 = Now(), prevTick = g_lastTick;
     FrameTiming(tick0);
+    gl = RD(G(VAR_GLIDER)); FramePacing(prevTick ? tick0 - prevTick : 0, Ok(gl, 4) ? RD(gl) : 0);
     if (g_state != 2) return;
     ag = AutoGen();
     if (!ag || !Ok(ag + 4, 16)) return;
@@ -1184,6 +1245,27 @@ void AgStream_Stats(void (*out)(const char*, ...)) {
         }
         out("ag: resident %.1f M triangles in %u parts (draw calls); chunks by kind: L20 %u L19 %u L18 %u L17 %u full(unknown level) %u generated %u; %.1f fps",
             tris / 1e6, parts, byLevel[20], byLevel[19], byLevel[18], byLevel[17], unk, gen, g_fps); }
+    {   // GPU memory of the streamed autogen by LOD: textures (bytes of all mips) and vertex + index buffers (size classes)
+        unsigned long long tb[C3H_MAX_LOD] = {0}, bb[C3H_MAX_LOD] = {0}; unsigned tn[C3H_MAX_LOD] = {0}, big[4] = {0}; D3D11_TEXTURE2D_DESC td; D3D11_BUFFER_DESC bd;
+        for (k = 0; k < g_L.n_textures * g_L.n_lods; k++) if (g_tex[k].tex) {
+            unsigned l = k % g_L.n_lods, m; unsigned long long s = 0;
+            ID3D11Texture2D_GetDesc(g_tex[k].tex, &td);
+            for (m = 0; m < td.MipLevels; m++) {
+                unsigned w = td.Width >> m, h = td.Height >> m; if (!w) w = 1; if (!h) h = 1;
+                s += td.Format == DXGI_FORMAT_BC1_UNORM ? (unsigned long long)((w + 3) / 4) * ((h + 3) / 4) * 8
+                   : td.Format == DXGI_FORMAT_B8G8R8A8_UNORM ? (unsigned long long)w * h * 4 : (unsigned long long)((w + 3) / 4) * ((h + 3) / 4) * 16;
+            }
+            if (l < C3H_MAX_LOD) { tb[l] += s; tn[l]++; }
+            big[td.Width >= 4096 ? 3 : td.Width >= 2048 ? 2 : td.Width >= 1024 ? 1 : 0]++;
+        }
+        for (c = 0; c < (int)g_L.n_chunks; c++) if (g_res[c] >= 0 && g_res[c] < C3H_MAX_LOD) {
+            if (g_vb[c]) { ID3D11Buffer_GetDesc(g_vb[c], &bd); bb[g_res[c]] += bd.ByteWidth; }
+            if (g_ib[c]) { ID3D11Buffer_GetDesc(g_ib[c], &bd); bb[g_res[c]] += bd.ByteWidth; }
+        }
+        out("ag: GPU memory: textures lod0 %u/%llu MB lod1 %u/%llu MB lod2 %u/%llu MB lod3 %u/%llu MB (count/MB; widths <1k %u, 1k %u, 2k %u, 4k+ %u); "
+            "buffers lod0 %llu lod1 %llu lod2 %llu lod3 %llu MB; pools %u MB",
+            tn[0], tb[0] >> 20, tn[1], tb[1] >> 20, tn[2], tb[2] >> 20, tn[3], tb[3] >> 20, big[0], big[1], big[2], big[3],
+            bb[0] >> 20, bb[1] >> 20, bb[2] >> 20, bb[3] >> 20, (g_poolBytes + g_bpoolBytes) >> 20); }
     out("ag frames: %u, slowest %.0f ms; slow >30 ms %u (streaming caused %u), >50 %u (%u), >100 %u (%u), >200 %u (%u)",
         g_frameN, g_frameMax, g_slow[0], g_slowOurs[0], g_slow[1], g_slowOurs[1], g_slow[2], g_slowOurs[2], g_slow[3], g_slowOurs[3]);
 }
