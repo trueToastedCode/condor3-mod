@@ -93,9 +93,15 @@ camera columns (docs/C3VIEW.md), and `scripts/viewshots.sh <Condor>/postfx/posit
 | `ap` | logs the state: targets, airspeed, pitch, bank, heading, stick |
 | `stick AIL ELE` / `stick off` | holds the stick at fixed positions (-1..1; aileron + = roll right, elevator + = nose up). For tests |
 
+Keys while flying (defaults, changeable in `postfx\keys.txt`): **5** on / wings level, **6** on holding the current bank and speed,
+**7** / **8** bank 5° more left / right, **R** / **U** speed target -5 / +5 km/h, **9** off (see the main README). They act like
+`ap circle` / `ap speed` (a bank of 0 is wings level without a heading to hold; `ap straight` holds a heading) and log
+`ap: key ap_right -> bank 20, speed 95 km/h (now ias 94, bank 15.2)`.
+
 The autopilot moves the stick (aileron and elevator), like a pilot would: the speed is held with the pitch (too fast = nose up), the
 heading or circle with the bank. The rudder is left to Condor's auto-rudder. Every 2 s it logs a line `ap: ias 110/110 km/h, pitch
--2.1/-1.7, bank 30.5/30.0, heading 259 (circling) ...` (actual/target). Typical accuracy: speed ±3 km/h, bank ±4°, heading ±3°.
+-2.1/-1.7, bank 30.5/30.0, heading 259 (bank hold) ...` (actual/target). Typical accuracy: speed ±3 km/h, bank ±4° (on average
+within 1.5°: a small integral takes out the glider's own roll tendency in turns), heading ±3°.
 `ap circle` and `ap straight` switch the autopilot on if it is off. Example test flight:
 
     freeze on

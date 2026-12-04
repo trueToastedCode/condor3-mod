@@ -1384,6 +1384,7 @@ static int ReadProjection(PfxCamera* cam) {
 
 static void FreezeFrame(void);
 static void DoAp(const char* line); static volatile int g_apOn, g_apReset = 1;   // autopilot (see "speed + autopilot")
+static void ApKeys(void);                                                         // autopilot keys (keys.txt)
 static void DoDump(const char* name);
 // ---- yaw string: translucent overlay layer ----------------------------------------------------------------
 // Avion.Panel.DrawYawstring (FUN_006face8) draws the yaw string after the cockpit depth clear with the engine's global
@@ -1706,7 +1707,7 @@ static void HudPre(void* address, DobbyRegisterContext* rc) {
 //   move DX DY DZ           offset the glider position (metres, x west, y north, z up)
 //   speed KMH               set the indicated airspeed (direction through the air kept)
 //   ap on [KMH] | off | straight [HDG] | circle BANK | speed KMH   autopilot (stick: pitch holds speed, bank holds heading /
-//                           circle, + = right); hotkey Ctrl+Shift+A;  stick AIL ELE | stick off: fixed stick for tests
+//                           circle, + = right); hotkey Ctrl+Shift+A; keys 5 6 7 8 9 R U (keys.txt);  stick AIL ELE | stick off
 //   wait MS                 pause the script
 #include <ctype.h>
 static HWND g_main = NULL;
@@ -1939,6 +1940,7 @@ static void FreezeFrame(void) {
         int d = (GetAsyncKeyState('A') & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
         if (d && !prevA) DoAp(g_apOn ? "ap off" : "ap on");
         prevA = d; }
+    ApKeys();
     if (g_gotoPending) GotoApply();
     if (g_attPending) {
         uint32_t o = GliderObj(); float p, r, y;
@@ -1973,7 +1975,7 @@ static volatile float g_apHdg, g_apBank, g_apKmh;               // targets: head
 static volatile int   g_stickOn;                                // `stick` test mode (g_apReset: restart the controller state)
 static volatile float g_stickSet[2];                             // `stick AIL ELE`
 static volatile float g_speedSet = -1;                           // `speed KMH`, applied before the next physics step
-static float g_apIe, g_apIv, g_apPrevP, g_apPrevR, g_apPrevY, g_apOut[2], g_apRate[3]; static LARGE_INTEGER g_apT;
+static float g_apIe, g_apIv, g_apIb, g_apPrevP, g_apPrevR, g_apPrevY, g_apOut[2], g_apRate[3]; static LARGE_INTEGER g_apT;
 static float g_apTurnRate;                                       // heading change (deg/s), smoothed, for the log
 // Bank here is + = right wing down = -(AttGet roll): flown with AttGet roll +30 the heading went DOWN at 10 deg/s (= a coordinated
 // 30 deg turn at 110 km/h), i.e. AttGet's + roll is a left bank (the world frame is mirrored). Heading = compass (checked against
@@ -2011,7 +2013,7 @@ static void ApBeforePhysics(uint32_t o, int frozen) {
     ias = IasKmh(o);
     dt = (float)(now.QuadPart - g_apT.QuadPart) / (float)fq.QuadPart; g_apT = now;
     if (g_apReset || dt <= 0 || dt > 0.5f) {                     // (re)start: take over smoothly from the current stick / attitude
-        g_apIe = st[3]; g_apIv = p; g_apRate[0] = g_apRate[1] = g_apRate[2] = 0; g_apTurnRate = 0;
+        g_apIe = st[3]; g_apIv = p; g_apIb = 0; g_apRate[0] = g_apRate[1] = g_apRate[2] = 0; g_apTurnRate = 0;
         g_apPrevP = p; g_apPrevR = r; g_apPrevY = y; g_apReset = 0; return;
     }
     if (dt < 1e-4f) return;
@@ -2020,9 +2022,11 @@ static void ApBeforePhysics(uint32_t o, int frozen) {
         g_apRate[1] += (Wrap180(r - g_apPrevR) / dt - g_apRate[1]) * a;
         g_apTurnRate += (Wrap180(y - g_apPrevY) / dt - g_apTurnRate) * Clampf(dt / 1.0f, 0, 1);
         g_apPrevP = p; g_apPrevR = r; g_apPrevY = y; }
-    // roll: bank target (heading hold: bank toward the heading, 1 deg per deg, at most 25), PD on bank
+    // roll: bank target (heading hold: bank toward the heading, 1 deg per deg, at most 25), PID on bank. The integral (only near
+    // the target, so a new bank target does not wind it up) takes out the steady error in turns (the glider's own roll tendency)
     bank = g_apMode == 1 ? g_apBank : Clampf(Wrap180(g_apHdg - y) * 1.0f, -25, 25);
-    ail = AP_AIL_SIGN * (0.03f * (bank - r) - 0.012f * g_apRate[1]);
+    if (fabsf(bank - r) < 6) g_apIb = Clampf(g_apIb + 0.012f * (bank - r) * dt, -0.15f, 0.15f);
+    ail = AP_AIL_SIGN * (0.03f * (bank - r) + g_apIb - 0.012f * g_apRate[1]);
     ail = Clampf(ail, -0.7f, 0.7f);
     // speed -> pitch target: too fast = nose up. The integral finds the glide pitch for this speed and bank.
     e = ias - g_apKmh;
@@ -2036,7 +2040,7 @@ static void ApBeforePhysics(uint32_t o, int frozen) {
     if (GetTickCount() - lastLog >= 2000) {
         lastLog = GetTickCount();
         RLog("ap: ias %.0f/%.0f km/h, pitch %.1f/%.1f, bank %.1f/%.1f, heading %.0f%s (turn %.1f deg/s), stick ail %.2f ele %.2f, alt %.0f m",
-             ias, g_apKmh, p, tp, r, bank, y, g_apMode == 0 ? "" : " (circling)", g_apTurnRate, ail, ele, *(double*)(uintptr_t)(o + 0x6e8));
+             ias, g_apKmh, p, tp, r, bank, y, g_apMode == 0 ? " (heading hold)" : " (bank hold)", g_apTurnRate, ail, ele, *(double*)(uintptr_t)(o + 0x6e8));
     }
 }
 // ap on [KMH] | off | straight [HDG] | circle BANK | speed KMH | (nothing: status);  stick AIL ELE | stick off;  speed KMH
@@ -2078,6 +2082,109 @@ static void DoStick(const char* line) {
     if (sscanf(line, "%*s %f %f", &a, &e) != 2) { RLog("stick: usage stick AIL ELE (-1..1) | stick off"); return; }
     g_stickSet[0] = Clampf(a, -1, 1); g_stickSet[1] = Clampf(e, -1, 1); g_apOn = 0; g_stickOn = 1;
     RLog("stick: aileron %.2f elevator %.2f (held until stick off / ap on)", g_stickSet[0], g_stickSet[1]);
+}
+
+// ---- autopilot keys (postfx\keys.txt) ---------------------------------------------------------------------------
+// Single keys while flying: autopilot on wings level / holding the current bank (both at the current speed), bank and speed in
+// steps, off. Condor reads the keyboard itself (DirectInput) and also sees these keys, so the defaults are keys its default
+// assignments (controls.ini) leave free: 5 6 7 8 9 R U; keys.txt changes them. Only while a Condor window has the focus and Ctrl
+// and Alt are up (Ctrl+Shift+R is the performance overlay). Bank / speed keys repeat while held.
+enum { AK_LEVEL, AK_BANK, AK_LEFT, AK_RIGHT, AK_SLOWER, AK_FASTER, AK_OFF, AK_N };
+static const struct { const char* name; const char* def; const char* help; } kApKey[AK_N] = {
+    {"ap_level",  "5", "autopilot on: wings level at the current speed (when on: level the wings, keep the speed)"},
+    {"ap_bank",   "6", "autopilot on: hold the bank and speed the glider has now"},
+    {"ap_left",   "7", "bank one step more to the left (from wings level: left turn; banked right: shallower)"},
+    {"ap_right",  "8", "bank one step more to the right"},
+    {"ap_slower", "r", "target speed one step lower"},
+    {"ap_faster", "u", "target speed one step higher"},
+    {"ap_off",    "9", "autopilot off (the stick is yours)"},
+};
+static int g_akVk[AK_N]; static float g_akBankStep = 5, g_akSpeedStep = 5; static DWORD g_apOffTick;
+static void ApKeysLoad(void) {                                    // keys.txt: read, or written with the defaults when missing
+    char path[MAX_PATH], line[256], k[32], v[32]; FILE* f; int i;
+    for (i = 0; i < AK_N; i++) g_akVk[i] = KeyVk(kApKey[i].def);
+    g_akBankStep = 5; g_akSpeedStep = 5;
+    _snprintf(path, sizeof path, "%s\\keys.txt", g_dir);
+    if (!(f = fopen(path, "r"))) {
+        if ((f = fopen(path, "w"))) {
+            fprintf(f, "# keys.txt - autopilot keys of the Condor 3 mod. One \"action key\" per line, # starts a comment. Changes are used\n"
+                       "# within a few seconds; delete the file to get the defaults back.\n"
+                       "# Keys: a..z, 0..9, f1..f12, up down left right pgup pgdn home end enter space tab back pause plus minus (numpad + -),\n"
+                       "# 0xNN (a Windows virtual-key code), none. Condor reads the keyboard itself and also sees these keys: use keys that have\n"
+                       "# no function in your Condor controls (Setup > Controls). They work only while Ctrl and Alt are up.\n\n");
+            for (i = 0; i < AK_N; i++) fprintf(f, "%-11s %-6s # %s\n", kApKey[i].name, kApKey[i].def, kApKey[i].help);
+            fprintf(f, "bank_step   5      # degrees per press of ap_left / ap_right\nspeed_step  5      # km/h per press of ap_slower / ap_faster\n");
+            fclose(f);
+        }
+        return;
+    }
+    while (fgets(line, sizeof line, f)) {
+        char* h = strchr(line, '#'); if (h) *h = 0;
+        if (sscanf(line, "%31s %31s", k, v) != 2) continue;
+        if (!_stricmp(k, "bank_step")) { float s = (float)atof(v); if (s >= 1 && s <= 30) g_akBankStep = s; continue; }
+        if (!_stricmp(k, "speed_step")) { float s = (float)atof(v); if (s >= 1 && s <= 50) g_akSpeedStep = s; continue; }
+        for (i = 0; i < AK_N; i++) if (!_stricmp(k, kApKey[i].name)) {
+            g_akVk[i] = !_stricmp(v, "none") ? 0 : KeyVk(v);
+            if (!g_akVk[i] && _stricmp(v, "none")) RLog("keys.txt: unknown key '%s' for %s", v, k);
+        }
+    }
+    fclose(f);
+}
+static float ApNowBank(uint32_t o) { float p, r, y; AttGet((float*)(uintptr_t)(o + 0x5cc), &p, &r, &y); return -r; }   // + = right
+static void ApEngage(uint32_t o) {                                // switch on with the current speed as the target (if off)
+    if (g_apOn) return;
+    g_apKmh = IasKmh(o) > 50 ? floorf(IasKmh(o) + 0.5f) : 100.0f;
+    g_apMode = 1; g_apBank = 0; g_apReset = 1; g_stickOn = 0; g_apOn = 1;
+}
+static void ApKeyAction(int a) {
+    uint32_t o = GliderObj(); float b;
+    if (a == AK_OFF) { if (g_apOn) { g_apOn = 0; RLog("ap: off (key)"); } return; }
+    if (!o) return;
+    switch (a) {
+    case AK_LEVEL: ApEngage(o); g_apMode = 1; g_apBank = 0; break;
+    case AK_BANK:  b = ApNowBank(o); ApEngage(o); g_apMode = 1; g_apBank = Clampf(floorf(b + 0.5f), -60, 60); break;
+    case AK_LEFT: case AK_RIGHT:                                  // from the bank target (heading hold or just switched on: the bank now),
+        b = g_apOn && g_apMode == 1 ? g_apBank : ApNowBank(o);    // to the next multiple of the step
+        ApEngage(o);
+        b = a == AK_RIGHT ? (floorf(b / g_akBankStep + 1e-3f) + 1) * g_akBankStep : (ceilf(b / g_akBankStep - 1e-3f) - 1) * g_akBankStep;
+        g_apMode = 1; g_apBank = Clampf(b, -60, 60); break;
+    case AK_SLOWER: case AK_FASTER:
+        if (!g_apOn) return;
+        b = a == AK_FASTER ? (floorf(g_apKmh / g_akSpeedStep + 1e-3f) + 1) * g_akSpeedStep : (ceilf(g_apKmh / g_akSpeedStep - 1e-3f) - 1) * g_akSpeedStep;
+        g_apKmh = Clampf(b, 50, 300); break;
+    }
+    RLog("ap: key %s -> bank %.0f, speed %.0f km/h (now ias %.0f, bank %.1f)", kApKey[a].name, g_apBank, g_apKmh, IasKmh(o), ApNowBank(o));
+}
+static void ApKeys(void) {                                        // once per frame (main thread)
+    static int loaded, prev[AK_N], wasOn; static DWORD lastCheck, nextRep[AK_N]; static FILETIME ft;
+    DWORD now = GetTickCount(); HWND fg = GetForegroundWindow(); DWORD pid = 0; int i, ok;
+    if (!loaded || now - lastCheck > 2000) {                      // keys.txt changed?
+        char path[MAX_PATH]; WIN32_FILE_ATTRIBUTE_DATA fa; lastCheck = now;
+        _snprintf(path, sizeof path, "%s\\keys.txt", g_dir);
+        if (!loaded || !GetFileAttributesExA(path, GetFileExInfoStandard, &fa) || CompareFileTime(&fa.ftLastWriteTime, &ft)) {
+            ApKeysLoad(); loaded = 1;
+            if (GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) ft = fa.ftLastWriteTime;
+        }
+    }
+    if (fg) GetWindowThreadProcessId(fg, &pid);
+    ok = pid == GetCurrentProcessId() && !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_MENU) & 0x8000);
+    for (i = 0; i < AK_N; i++) {
+        int down = ok && g_akVk[i] && (GetAsyncKeyState(g_akVk[i]) & 0x8000);
+        if (down && !prev[i]) { ApKeyAction(i); nextRep[i] = now + 500; }
+        else if (down && i >= AK_LEFT && i <= AK_FASTER && (int)(now - nextRep[i]) >= 0) { ApKeyAction(i); nextRep[i] = now + 200; }
+        prev[i] = down;
+    }
+    if (wasOn && !g_apOn) g_apOffTick = now;                      // (by key, Ctrl+Shift+A or cmd.txt)
+    wasOn = g_apOn;
+    {   // status line (top left, with or without the performance overlay; it disappears when no frame refreshes it)
+        char s[128] = "";
+        if (g_apOn && g_stickOn == 0) {
+            if (g_apMode == 0) _snprintf(s, sizeof s, "AP  heading %03.0f\xB0   %.0f km/h", g_apHdg, g_apKmh);
+            else if (fabsf(g_apBank) < 0.5f) _snprintf(s, sizeof s, "AP  wings level   %.0f km/h", g_apKmh);
+            else _snprintf(s, sizeof s, "AP  bank %.0f\xB0 %s   %.0f km/h", fabsf(g_apBank), g_apBank > 0 ? "right" : "left", g_apKmh);
+        } else if (g_apOffTick && now - g_apOffTick < 3000) strcpy(s, "AP  off");
+        PerfOv_Status(s);
+    }
 }
 
 // dump [NAME]: append "NAME x y z pitch roll yaw" to <game>\postfx\positions.txt (same columns as a views file for viewshots.sh /

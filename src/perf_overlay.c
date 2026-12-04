@@ -42,8 +42,11 @@ static void OLog(const char* fmt, ...) {
 static double Now(void) { static LARGE_INTEGER f; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart * 1000.0 / (double)f.QuadPart; }
 
 static volatile int g_on;
-static HANDLE g_thread;
+static HANDLE g_thread, g_wake;                                   // g_wake: render now (status line changed, overlay switched)
 static CRITICAL_SECTION g_lock; static int g_lockInit;
+// status line (the autopilot): shown with the panel or alone, while the game refreshes it every frame
+static wchar_t g_status[128]; static volatile LONG g_statusSeq; static volatile DWORD g_statusTick;
+static int StatusShown(void) { return g_status[0] && GetTickCount() - g_statusTick < 500; }
 
 // ---- frame times (render thread writes, stats thread reads) -----------------------------------------------------------------
 #define FT_N 8192                                                 // ~2 min at 60 fps, 57 s at 144
@@ -286,6 +289,7 @@ static void SensorStats(Stats* s) {
 
 // ---- the picture (GDI, stats thread) -------------------------------------------------------------------------------------------
 static uint8_t* g_pix; static int g_pixW, g_pixH; static volatile LONG g_pixSeq;   // shared (g_lock): premultiplied BGRA, top down
+static volatile LONG g_pixStatusSeq; static volatile int g_pixPerf;   // what the picture shows: that status line, the panel
 static const wchar_t* Num(wchar_t* b, double v, const wchar_t* fmt) { if (v < 0) wcscpy(b, L"--"); else _snwprintf(b, 32, fmt, v); return b; }
 typedef struct { HDC dc; int x, y, lh; } Pen;
 static void Seg(Pen* p, COLORREF c, const wchar_t* s) {           // a piece of text, continuing the line
@@ -298,10 +302,14 @@ static void Seg(Pen* p, COLORREF c, const wchar_t* s) {           // a piece of 
 #define C_HEAD_R RGB(210, 150, 255)
 #define C_TEXT   RGB(235, 235, 235)
 #define C_DIM    RGB(150, 150, 150)
+#define C_HEAD_AP RGB(90, 230, 230)
 static void Render(void) {
     static HDC dc; static HBITMAP bmp; static void* bits; static int bw, bh, fontPx; static HFONT font;
-    Stats s; float col[1024]; wchar_t b1[32], b2[32], b3[32], b4[32], b5[32], line[256]; Pen p; SIZE ch;
-    int px = g_bbH > 0 ? g_bbH / 60 : 16, w, h, gh, gw, i, nl = 8, x0, y0, pad;
+    Stats s; float col[1024]; wchar_t b1[32], b2[32], b3[32], b4[32], b5[32], line[256], st[128]; Pen p; SIZE ch;
+    int px = g_bbH > 0 ? g_bbH / 60 : 16, w, h, gh, gw, i, nl = 8, x0, y0, pad, perf = g_on, showSt; LONG stSeq;
+    EnterCriticalSection(&g_lock); wcscpy(st, g_status); stSeq = g_statusSeq; LeaveCriticalSection(&g_lock);
+    showSt = st[0] && StatusShown();
+    if (!perf && !showSt) return;
     if (px < 13) px = 13; if (px > 30) px = 30;
     if (!dc) dc = CreateCompatibleDC(NULL);
     if (px != fontPx) {
@@ -313,6 +321,8 @@ static void Render(void) {
     GetTextExtentPoint32W(dc, L"0", 1, &ch);
     pad = ch.cx; w = ch.cx * 64 + 2 * pad; gh = ch.cy * 3; gw = w - 2 * pad; if (gw > 1024) gw = 1024;
     h = pad + ch.cy * nl + gh + pad / 2 + pad;
+    if (perf && showSt) h += ch.cy;                               // the status line below the panel
+    if (!perf) { SIZE sz; GetTextExtentPoint32W(dc, st, (int)wcslen(st), &sz); w = sz.cx + 2 * pad; h = ch.cy + pad; }   // it alone
     if (w != bw || h != bh) {
         BITMAPINFO bi; memset(&bi, 0, sizeof bi);
         bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1;
@@ -322,11 +332,12 @@ static void Render(void) {
         if (!bmp) { bw = bh = 0; return; }
         SelectObject(dc, bmp); bw = w; bh = h;
     }
-    FrameStats(&s, col, gw, 5000.0 / gw);
-    SensorStats(&s);
     memset(bits, 0, (size_t)w * h * 4);
     SetBkMode(dc, TRANSPARENT);
     p.dc = dc; p.lh = ch.cy; x0 = pad; y0 = pad / 2;
+    if (!perf) { p.x = x0; p.y = y0; goto status; }
+    FrameStats(&s, col, gw, 5000.0 / gw);
+    SensorStats(&s);
     // frames
     p.x = x0; p.y = y0;
     Seg(&p, C_HEAD_F, L"FPS "); Seg(&p, C_TEXT, Num(b1, s.fpsNow, L"%.0f"));
@@ -385,6 +396,13 @@ static void Render(void) {
     Seg(&p, C_HEAD_R, L"    "); Seg(&p, C_DIM, L"Condor "); Seg(&p, C_TEXT, Num(b1, s.ramGame >= 0 ? s.ramGame / 1073741824.0 : -1, L"%.1f GB"));
     Seg(&p, C_DIM, L"   helper "); Seg(&p, C_TEXT, Num(b2, s.ramHelper >= 0 ? s.ramHelper / 1073741824.0 : -1, L"%.1f GB"));
     Seg(&p, C_DIM, L"   read from disk "); Seg(&p, s.pagingMBs > 1 ? RGB(255, 120, 90) : C_TEXT, Num(b3, s.pagingMBs, L"%.1f MB/s"));
+    p.x = x0; p.y += p.lh;
+status:
+    if (showSt) {                                                 // "AP  bank 20° right   105 km/h": the first word as a heading
+        const wchar_t* sp = wcschr(st, L' ');
+        if (sp) { wchar_t head[32]; int n = (int)(sp - st) < 31 ? (int)(sp - st) : 31; wcsncpy(head, st, n); head[n] = 0; Seg(&p, C_HEAD_AP, head); Seg(&p, C_TEXT, sp); }
+        else Seg(&p, C_TEXT, st);
+    }
     // coverage -> premultiplied alpha, on a half transparent dark panel
     for (i = 0; i < w * h; i++) {
         uint8_t* q = (uint8_t*)bits + (size_t)i * 4; int a = q[0] > q[1] ? q[0] : q[1]; if (q[2] > a) a = q[2];
@@ -392,20 +410,26 @@ static void Render(void) {
     }
     EnterCriticalSection(&g_lock);
     if (g_pixW != w || g_pixH != h) { free(g_pix); g_pix = (uint8_t*)malloc((size_t)w * h * 4); g_pixW = g_pix ? w : 0; g_pixH = g_pix ? h : 0; }
-    if (g_pix) { memcpy(g_pix, bits, (size_t)w * h * 4); g_pixSeq++; }
+    if (g_pix) { memcpy(g_pix, bits, (size_t)w * h * 4); g_pixStatusSeq = showSt ? stSeq : -1; g_pixPerf = perf; g_pixSeq++; }
     LeaveCriticalSection(&g_lock);
 }
 static DWORD WINAPI StatsThread(LPVOID unused) {
     double tc; (void)unused;
     PdhInit(); AdlInit();
     { double t, c[MAXCPU]; CpuUsage(&t, c); }
-    for (;;) {
-        if (!g_on) { Sleep(200); continue; }
+    for (;;) {                                                    // the panel twice a second; the status line alone when it changes
+        if (!g_on && !StatusShown()) { WaitForSingleObject(g_wake, 200); continue; }
         tc = Now();
         Render();
-        tc = 500 - (Now() - tc); Sleep(tc > 50 ? (DWORD)tc : 50);
+        tc = 500 - (Now() - tc);
+        WaitForSingleObject(g_wake, !g_on ? 500 : tc > 50 ? (DWORD)tc : 50);
     }
     return 0;
+}
+static void EnsureThread(void) {
+    if (!g_lockInit) { InitializeCriticalSection(&g_lock); g_lockInit = 1; }
+    if (!g_wake) g_wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!g_thread) g_thread = CreateThread(NULL, 0, StatsThread, NULL, 0, NULL);
 }
 
 // ---- drawing (render thread) ------------------------------------------------------------------------------------------------
@@ -559,10 +583,21 @@ static void Draw(IDXGISwapChain* sc) {
 void PerfOv_Set(int on) {
     if (!g_lockInit) { InitializeCriticalSection(&g_lock); g_lockInit = 1; }
     g_on = on < 0 ? !g_on : on != 0;
-    if (g_on && !g_thread) g_thread = CreateThread(NULL, 0, StatsThread, NULL, 0, NULL);
+    if (g_on) EnsureThread();
+    if (g_wake) SetEvent(g_wake);
     OLog("perf overlay: %s", g_on ? "on" : "off");
 }
 int PerfOv_On(void) { return g_on; }
+void PerfOv_Status(const char* text) {
+    wchar_t w[128]; int n;
+    if (!text || !text[0]) { g_status[0] = 0; return; }          // (a single store: nothing to tear)
+    n = MultiByteToWideChar(1252, 0, text, -1, w, 128); if (n <= 0) return; w[127] = 0;
+    g_statusTick = GetTickCount();
+    if (!wcscmp(w, g_status)) return;
+    EnsureThread();
+    EnterCriticalSection(&g_lock); wcscpy(g_status, w); InterlockedIncrement(&g_statusSeq); LeaveCriticalSection(&g_lock);
+    SetEvent(g_wake);
+}
 void PerfOv_Present(void* swapChain) {
     static int prevKey; double now = Now(); int key;
     if (g_lastPresent > 0 && now - g_lastPresent < 5000) { g_ft[g_ftW & (FT_N - 1)] = (float)(now - g_lastPresent); InterlockedIncrement(&g_ftW); }
@@ -572,5 +607,6 @@ void PerfOv_Present(void* swapChain) {
     key = (GetAsyncKeyState('R') & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
     if (key && !prevKey) PerfOv_Set(-1);
     prevKey = key;
-    if (g_on && swapChain) Draw((IDXGISwapChain*)swapChain);
+    // the panel; or the status line alone, once the picture shows the current one (not the panel / an older line)
+    if (swapChain && (g_on || (StatusShown() && !g_pixPerf && g_pixStatusSeq == g_statusSeq))) Draw((IDXGISwapChain*)swapChain);
 }
