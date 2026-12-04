@@ -7,5 +7,5 @@ void PerfOv_Present(void* swapChain);   // render thread, from the Present detou
 void PerfOv_Set(int on);                // 1 on, 0 off, -1 toggle
 int  PerfOv_On(void);
 void PerfOv_SetLog(void* file);         // FILE* for its few log lines (postfx.log)
-void PerfOv_Status(const char* text);   // one status line (the autopilot; Windows-1252), top left: alone, or below the panel. Call
+void PerfOv_Status(const char* text);   // one status line (the autopilot; Windows-1252), bottom left, on its own panel. Call
                                         // every frame while it should show ("" = none); it disappears 0.5 s after the last call

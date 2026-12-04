@@ -288,8 +288,27 @@ static void SensorStats(Stats* s) {
 }
 
 // ---- the picture (GDI, stats thread) -------------------------------------------------------------------------------------------
-static uint8_t* g_pix; static int g_pixW, g_pixH; static volatile LONG g_pixSeq;   // shared (g_lock): premultiplied BGRA, top down
-static volatile LONG g_pixStatusSeq; static volatile int g_pixPerf;   // what the picture shows: that status line, the panel
+// Two pictures (g_lock): 0 = the panel (top left), 1 = the status line (bottom left). Premultiplied BGRA, top down.
+typedef struct { uint8_t* pix; int w, h; volatile LONG seq; volatile LONG statusSeq; } Pic;
+static Pic g_pic[2];
+static void Publish(int k, const void* bits, int w, int h, LONG statusSeq) {   // coverage -> alpha on a half transparent dark panel
+    Pic* q = &g_pic[k]; int i;
+    for (i = 0; i < w * h; i++) {
+        uint8_t* c = (uint8_t*)bits + (size_t)i * 4; int a = c[0] > c[1] ? c[0] : c[1]; if (c[2] > a) a = c[2];
+        c[3] = (uint8_t)(a + (255 - a) * 150 / 255);
+    }
+    EnterCriticalSection(&g_lock);
+    if (q->w != w || q->h != h) { free(q->pix); q->pix = (uint8_t*)malloc((size_t)w * h * 4); q->w = q->pix ? w : 0; q->h = q->pix ? h : 0; }
+    if (q->pix) { memcpy(q->pix, bits, (size_t)w * h * 4); q->statusSeq = statusSeq; q->seq++; }
+    LeaveCriticalSection(&g_lock);
+}
+static HFONT OvFont(int px) {                                     // the overlay font at this pixel size (one per size, kept)
+    static HFONT f[32];
+    if (px < 13) px = 13; if (px > 30) px = 30;
+    if (!f[px]) f[px] = CreateFontW(-px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                    FIXED_PITCH | FF_MODERN, L"Consolas");
+    return f[px];
+}
 static const wchar_t* Num(wchar_t* b, double v, const wchar_t* fmt) { if (v < 0) wcscpy(b, L"--"); else _snwprintf(b, 32, fmt, v); return b; }
 typedef struct { HDC dc; int x, y, lh; } Pen;
 static void Seg(Pen* p, COLORREF c, const wchar_t* s) {           // a piece of text, continuing the line
@@ -303,26 +322,42 @@ static void Seg(Pen* p, COLORREF c, const wchar_t* s) {           // a piece of 
 #define C_TEXT   RGB(235, 235, 235)
 #define C_DIM    RGB(150, 150, 150)
 #define C_HEAD_AP RGB(90, 230, 230)
-static void Render(void) {
-    static HDC dc; static HBITMAP bmp; static void* bits; static int bw, bh, fontPx; static HFONT font;
-    Stats s; float col[1024]; wchar_t b1[32], b2[32], b3[32], b4[32], b5[32], line[256], st[128]; Pen p; SIZE ch;
-    int px = g_bbH > 0 ? g_bbH / 60 : 16, w, h, gh, gw, i, nl = 8, x0, y0, pad, perf = g_on, showSt; LONG stSeq;
-    EnterCriticalSection(&g_lock); wcscpy(st, g_status); stSeq = g_statusSeq; LeaveCriticalSection(&g_lock);
-    showSt = st[0] && StatusShown();
-    if (!perf && !showSt) return;
-    if (px < 13) px = 13; if (px > 30) px = 30;
+// the status line alone (bottom left): "AP  bank 20° right   95 km/h", the first word as a heading
+static void RenderStatus(void) {
+    static HDC dc; static HBITMAP bmp; static void* bits; static int bw, bh;
+    wchar_t st[128]; const wchar_t* sp; Pen p; SIZE ch, sz; int w, h, pad; LONG seq;
+    EnterCriticalSection(&g_lock); wcscpy(st, g_status); seq = g_statusSeq; LeaveCriticalSection(&g_lock);
+    if (!st[0]) return;
     if (!dc) dc = CreateCompatibleDC(NULL);
-    if (px != fontPx) {
-        if (font) DeleteObject(font);
-        font = CreateFontW(-px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                           FIXED_PITCH | FF_MODERN, L"Consolas");
-        fontPx = px; SelectObject(dc, font);
+    SelectObject(dc, OvFont(g_bbH > 0 ? g_bbH / 60 : 16));
+    GetTextExtentPoint32W(dc, L"0", 1, &ch); GetTextExtentPoint32W(dc, st, (int)wcslen(st), &sz);
+    pad = ch.cx; w = sz.cx + 2 * pad; h = ch.cy + pad;
+    if (w != bw || h != bh) {
+        BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        if (bmp) DeleteObject(bmp);
+        bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (!bmp) { bw = bh = 0; return; }
+        SelectObject(dc, bmp); bw = w; bh = h;
     }
+    memset(bits, 0, (size_t)w * h * 4);
+    SetBkMode(dc, TRANSPARENT);
+    p.dc = dc; p.lh = ch.cy; p.x = pad; p.y = pad / 2;
+    sp = wcschr(st, L' ');
+    if (sp) { wchar_t head[32]; int n = (int)(sp - st) < 31 ? (int)(sp - st) : 31; wcsncpy(head, st, n); head[n] = 0; Seg(&p, C_HEAD_AP, head); Seg(&p, C_TEXT, sp); }
+    else Seg(&p, C_TEXT, st);
+    Publish(1, bits, w, h, seq);
+}
+static void Render(void) {
+    static HDC dc; static HBITMAP bmp; static void* bits; static int bw, bh;
+    Stats s; float col[1024]; wchar_t b1[32], b2[32], b3[32], b4[32], b5[32], line[256]; Pen p; SIZE ch;
+    int w, h, gh, gw, i, nl = 8, x0, y0, pad;
+    if (!dc) dc = CreateCompatibleDC(NULL);
+    SelectObject(dc, OvFont(g_bbH > 0 ? g_bbH / 60 : 16));
     GetTextExtentPoint32W(dc, L"0", 1, &ch);
     pad = ch.cx; w = ch.cx * 64 + 2 * pad; gh = ch.cy * 3; gw = w - 2 * pad; if (gw > 1024) gw = 1024;
     h = pad + ch.cy * nl + gh + pad / 2 + pad;
-    if (perf && showSt) h += ch.cy;                               // the status line below the panel
-    if (!perf) { SIZE sz; GetTextExtentPoint32W(dc, st, (int)wcslen(st), &sz); w = sz.cx + 2 * pad; h = ch.cy + pad; }   // it alone
     if (w != bw || h != bh) {
         BITMAPINFO bi; memset(&bi, 0, sizeof bi);
         bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1;
@@ -335,7 +370,6 @@ static void Render(void) {
     memset(bits, 0, (size_t)w * h * 4);
     SetBkMode(dc, TRANSPARENT);
     p.dc = dc; p.lh = ch.cy; x0 = pad; y0 = pad / 2;
-    if (!perf) { p.x = x0; p.y = y0; goto status; }
     FrameStats(&s, col, gw, 5000.0 / gw);
     SensorStats(&s);
     // frames
@@ -396,33 +430,20 @@ static void Render(void) {
     Seg(&p, C_HEAD_R, L"    "); Seg(&p, C_DIM, L"Condor "); Seg(&p, C_TEXT, Num(b1, s.ramGame >= 0 ? s.ramGame / 1073741824.0 : -1, L"%.1f GB"));
     Seg(&p, C_DIM, L"   helper "); Seg(&p, C_TEXT, Num(b2, s.ramHelper >= 0 ? s.ramHelper / 1073741824.0 : -1, L"%.1f GB"));
     Seg(&p, C_DIM, L"   read from disk "); Seg(&p, s.pagingMBs > 1 ? RGB(255, 120, 90) : C_TEXT, Num(b3, s.pagingMBs, L"%.1f MB/s"));
-    p.x = x0; p.y += p.lh;
-status:
-    if (showSt) {                                                 // "AP  bank 20° right   105 km/h": the first word as a heading
-        const wchar_t* sp = wcschr(st, L' ');
-        if (sp) { wchar_t head[32]; int n = (int)(sp - st) < 31 ? (int)(sp - st) : 31; wcsncpy(head, st, n); head[n] = 0; Seg(&p, C_HEAD_AP, head); Seg(&p, C_TEXT, sp); }
-        else Seg(&p, C_TEXT, st);
-    }
-    // coverage -> premultiplied alpha, on a half transparent dark panel
-    for (i = 0; i < w * h; i++) {
-        uint8_t* q = (uint8_t*)bits + (size_t)i * 4; int a = q[0] > q[1] ? q[0] : q[1]; if (q[2] > a) a = q[2];
-        q[3] = (uint8_t)(a + (255 - a) * 150 / 255);
-    }
-    EnterCriticalSection(&g_lock);
-    if (g_pixW != w || g_pixH != h) { free(g_pix); g_pix = (uint8_t*)malloc((size_t)w * h * 4); g_pixW = g_pix ? w : 0; g_pixH = g_pix ? h : 0; }
-    if (g_pix) { memcpy(g_pix, bits, (size_t)w * h * 4); g_pixStatusSeq = showSt ? stSeq : -1; g_pixPerf = perf; g_pixSeq++; }
-    LeaveCriticalSection(&g_lock);
+    Publish(0, bits, w, h, 0);
 }
 static DWORD WINAPI StatsThread(LPVOID unused) {
-    double tc; (void)unused;
+    double next = 0; (void)unused;
     PdhInit(); AdlInit();
     { double t, c[MAXCPU]; CpuUsage(&t, c); }
-    for (;;) {                                                    // the panel twice a second; the status line alone when it changes
-        if (!g_on && !StatusShown()) { WaitForSingleObject(g_wake, 200); continue; }
-        tc = Now();
-        Render();
-        tc = 500 - (Now() - tc);
-        WaitForSingleObject(g_wake, !g_on ? 500 : tc > 50 ? (DWORD)tc : 50);
+    for (;;) {                                                    // the panel twice a second, the status line when it changes
+        double now = Now(); DWORD wait = 200;
+        if (g_status[0] && g_pic[1].statusSeq != g_statusSeq) RenderStatus();
+        if (g_on) {
+            if (now >= next) { Render(); next = now + 500; }
+            wait = (DWORD)(next - now > 1 ? next - now : 1);
+        }
+        WaitForSingleObject(g_wake, wait);
     }
     return 0;
 }
@@ -448,12 +469,15 @@ typedef HRESULT (WINAPI* CompileFn)(const void*, SIZE_T, const char*, const void
 static struct {
     ID3D11Device* dev; int failed;
     ID3D11VertexShader* vs; ID3D11PixelShader* ps; ID3D11Buffer* cb; ID3D11SamplerState* smp; ID3D11BlendState* bs;
-    ID3D11RasterizerState* rs; ID3D11DepthStencilState* ds; ID3D11Texture2D* tex; ID3D11ShaderResourceView* srv; int tw, th; LONG seq;
+    ID3D11RasterizerState* rs; ID3D11DepthStencilState* ds;
+    struct { ID3D11Texture2D* tex; ID3D11ShaderResourceView* srv; int tw, th; LONG seq; } t[2];   // the two pictures
 } R;
 static void Release(IUnknown** p) { if (*p) { IUnknown_Release(*p); *p = NULL; } }
 static void ResFree(void) {
+    int k;
     Release((IUnknown**)&R.vs); Release((IUnknown**)&R.ps); Release((IUnknown**)&R.cb); Release((IUnknown**)&R.smp); Release((IUnknown**)&R.bs);
-    Release((IUnknown**)&R.rs); Release((IUnknown**)&R.ds); Release((IUnknown**)&R.srv); Release((IUnknown**)&R.tex); R.tw = R.th = 0; R.seq = 0;
+    Release((IUnknown**)&R.rs); Release((IUnknown**)&R.ds);
+    for (k = 0; k < 2; k++) { Release((IUnknown**)&R.t[k].srv); Release((IUnknown**)&R.t[k].tex); R.t[k].tw = R.t[k].th = 0; R.t[k].seq = 0; }
 }
 static int ResInit(ID3D11Device* dev) {
     HMODULE hc = LoadLibraryA("d3dcompiler_47.dll"); CompileFn compile; ID3DBlob *bv = NULL, *bp = NULL, *err = NULL; int ok = 0;
@@ -501,9 +525,9 @@ static int ResInit(ID3D11Device* dev) {
         if (ad) IDXGIAdapter_Release(ad); if (dd) IDXGIDevice_Release(dd); }
     return ok;
 }
-static void Draw(IDXGISwapChain* sc) {
+static void Draw(IDXGISwapChain* sc, int showPanel, int showStatus) {
     ID3D11Device* dev = NULL; ID3D11DeviceContext* x = NULL; ID3D11Texture2D* bb = NULL; ID3D11RenderTargetView* rtv = NULL;
-    D3D11_TEXTURE2D_DESC td; float rect[4]; D3D11_VIEWPORT vp;
+    D3D11_TEXTURE2D_DESC td; float rect[4]; D3D11_VIEWPORT vp; int k, show[2];
     // saved state
     ID3D11RenderTargetView* oRtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]; ID3D11DepthStencilView* oDsv; ID3D11BlendState* oBs; FLOAT oBf[4]; UINT oMask;
     ID3D11DepthStencilState* oDs; UINT oRef; ID3D11RasterizerState* oRs; D3D11_VIEWPORT oVp[VP_MAX]; UINT oNvp;
@@ -517,27 +541,29 @@ static void Draw(IDXGISwapChain* sc) {
     if (FAILED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource*)bb, NULL, &rtv))) rtv = NULL;   // (made and released every frame:
     ID3D11Texture2D_Release(bb);                                                                         //  no reference kept, resizing works)
     ID3D11Device_GetImmediateContext(dev, &x);
+    show[0] = showPanel; show[1] = showStatus;
     if (rtv && x) {
-        EnterCriticalSection(&g_lock);                           // a new picture from the stats thread: upload
-        if (g_pix && g_pixSeq != R.seq) {
-            if (R.tw != g_pixW || R.th != g_pixH) {
+        EnterCriticalSection(&g_lock);                           // new pictures from the stats thread: upload
+        for (k = 0; k < 2; k++) {
+            Pic* q = &g_pic[k];
+            if (!show[k] || !q->pix || q->seq == R.t[k].seq) continue;
+            if (R.t[k].tw != q->w || R.t[k].th != q->h) {
                 D3D11_TEXTURE2D_DESC d; memset(&d, 0, sizeof d);
-                Release((IUnknown**)&R.srv); Release((IUnknown**)&R.tex);
-                d.Width = g_pixW; d.Height = g_pixH; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
+                Release((IUnknown**)&R.t[k].srv); Release((IUnknown**)&R.t[k].tex);
+                d.Width = q->w; d.Height = q->h; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
                 d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &d, NULL, &R.tex)) && SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource*)R.tex, NULL, &R.srv)))
-                    { R.tw = g_pixW; R.th = g_pixH; }
-                else { Release((IUnknown**)&R.srv); Release((IUnknown**)&R.tex); }
+                if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &d, NULL, &R.t[k].tex)) && SUCCEEDED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource*)R.t[k].tex, NULL, &R.t[k].srv)))
+                    { R.t[k].tw = q->w; R.t[k].th = q->h; }
+                else { Release((IUnknown**)&R.t[k].srv); Release((IUnknown**)&R.t[k].tex); R.t[k].tw = R.t[k].th = 0; }
             }
-            if (R.tex) ID3D11DeviceContext_UpdateSubresource(x, (ID3D11Resource*)R.tex, 0, NULL, g_pix, g_pixW * 4, 0);
-            R.seq = g_pixSeq;
+            if (R.t[k].tex) ID3D11DeviceContext_UpdateSubresource(x, (ID3D11Resource*)R.t[k].tex, 0, NULL, q->pix, q->w * 4, 0);
+            R.t[k].seq = q->seq;
         }
         LeaveCriticalSection(&g_lock);
     }
-    if (rtv && x && R.srv) {
-        int m = g_bbH / 90 > 4 ? g_bbH / 90 : 4, tw = R.tw < (int)td.Width - m ? R.tw : (int)td.Width - m, th = R.th < (int)td.Height - m ? R.th : (int)td.Height - m;
-        rect[0] = -1.0f + 2.0f * m / td.Width; rect[1] = 1.0f - 2.0f * m / td.Height;
-        rect[2] = -1.0f + 2.0f * (m + tw) / td.Width; rect[3] = 1.0f - 2.0f * (m + th) / td.Height;
+    for (k = 0; k < 2; k++) if (!R.t[k].srv) show[k] = 0;
+    if (rtv && x && (show[0] || show[1])) {
+        int m = g_bbH / 90 > 4 ? g_bbH / 90 : 4;
         // save what is changed
         ID3D11DeviceContext_OMGetRenderTargets(x, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oRtv, &oDsv);
         ID3D11DeviceContext_OMGetBlendState(x, &oBs, oBf, &oMask); ID3D11DeviceContext_OMGetDepthStencilState(x, &oDs, &oRef);
@@ -548,7 +574,6 @@ static void Draw(IDXGISwapChain* sc) {
         nci = 0; ID3D11DeviceContext_DSGetShader(x, &oDsh, NULL, &nci);
         ID3D11DeviceContext_VSGetConstantBuffers(x, 0, 1, &oCb); ID3D11DeviceContext_PSGetShaderResources(x, 0, 1, &oSrv); ID3D11DeviceContext_PSGetSamplers(x, 0, 1, &oSmp);
         // draw
-        ID3D11DeviceContext_UpdateSubresource(x, (ID3D11Resource*)R.cb, 0, NULL, rect, 0, 0);
         vp.TopLeftX = vp.TopLeftY = 0; vp.Width = (float)td.Width; vp.Height = (float)td.Height; vp.MinDepth = 0; vp.MaxDepth = 1;
         ID3D11DeviceContext_OMSetRenderTargets(x, 1, &rtv, NULL);
         ID3D11DeviceContext_OMSetBlendState(x, R.bs, NULL, 0xffffffff); ID3D11DeviceContext_OMSetDepthStencilState(x, R.ds, 0);
@@ -556,8 +581,16 @@ static void Draw(IDXGISwapChain* sc) {
         ID3D11DeviceContext_IASetInputLayout(x, NULL); ID3D11DeviceContext_IASetPrimitiveTopology(x, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         ID3D11DeviceContext_VSSetShader(x, R.vs, NULL, 0); ID3D11DeviceContext_PSSetShader(x, R.ps, NULL, 0);
         ID3D11DeviceContext_GSSetShader(x, NULL, NULL, 0); ID3D11DeviceContext_HSSetShader(x, NULL, NULL, 0); ID3D11DeviceContext_DSSetShader(x, NULL, NULL, 0);
-        ID3D11DeviceContext_VSSetConstantBuffers(x, 0, 1, &R.cb); ID3D11DeviceContext_PSSetShaderResources(x, 0, 1, &R.srv); ID3D11DeviceContext_PSSetSamplers(x, 0, 1, &R.smp);
-        ID3D11DeviceContext_Draw(x, 4, 0);
+        ID3D11DeviceContext_VSSetConstantBuffers(x, 0, 1, &R.cb); ID3D11DeviceContext_PSSetSamplers(x, 0, 1, &R.smp);
+        for (k = 0; k < 2; k++) if (show[k]) {                   // the panel top left, the status line bottom left
+            int tw = R.t[k].tw < (int)td.Width - m ? R.t[k].tw : (int)td.Width - m, th = R.t[k].th < (int)td.Height - m ? R.t[k].th : (int)td.Height - m;
+            int top = k == 0 ? m : (int)td.Height - m - th;
+            rect[0] = -1.0f + 2.0f * m / td.Width; rect[1] = 1.0f - 2.0f * top / td.Height;
+            rect[2] = -1.0f + 2.0f * (m + tw) / td.Width; rect[3] = 1.0f - 2.0f * (top + th) / td.Height;
+            ID3D11DeviceContext_UpdateSubresource(x, (ID3D11Resource*)R.cb, 0, NULL, rect, 0, 0);
+            ID3D11DeviceContext_PSSetShaderResources(x, 0, 1, &R.t[k].srv);
+            ID3D11DeviceContext_Draw(x, 4, 0);
+        }
         // restore
         ID3D11DeviceContext_OMSetRenderTargets(x, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oRtv, oDsv);
         ID3D11DeviceContext_OMSetBlendState(x, oBs, oBf, oMask); ID3D11DeviceContext_OMSetDepthStencilState(x, oDs, oRef);
@@ -607,6 +640,7 @@ void PerfOv_Present(void* swapChain) {
     key = (GetAsyncKeyState('R') & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
     if (key && !prevKey) PerfOv_Set(-1);
     prevKey = key;
-    // the panel; or the status line alone, once the picture shows the current one (not the panel / an older line)
-    if (swapChain && (g_on || (StatusShown() && !g_pixPerf && g_pixStatusSeq == g_statusSeq))) Draw((IDXGISwapChain*)swapChain);
+    // the panel; the status line once its picture shows the current text (not an older line)
+    {   int st = StatusShown() && g_pic[1].statusSeq == g_statusSeq;
+        if (swapChain && (g_on || st)) Draw((IDXGISwapChain*)swapChain, g_on, st); }
 }

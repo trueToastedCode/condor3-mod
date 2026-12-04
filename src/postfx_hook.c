@@ -1707,7 +1707,7 @@ static void HudPre(void* address, DobbyRegisterContext* rc) {
 //   move DX DY DZ           offset the glider position (metres, x west, y north, z up)
 //   speed KMH               set the indicated airspeed (direction through the air kept)
 //   ap on [KMH] | off | straight [HDG] | circle BANK | speed KMH   autopilot (stick: pitch holds speed, bank holds heading /
-//                           circle, + = right); hotkey Ctrl+Shift+A; keys 5 6 7 8 9 R U (keys.txt);  stick AIL ELE | stick off
+//                           circle, + = right); hotkey Ctrl+Shift+A; keys 5-9, Shift+7/8/9 (keys.txt);  stick AIL ELE | stick off
 //   wait MS                 pause the script
 #include <ctype.h>
 static HWND g_main = NULL;
@@ -2086,45 +2086,62 @@ static void DoStick(const char* line) {
 
 // ---- autopilot keys (postfx\keys.txt) ---------------------------------------------------------------------------
 // Single keys while flying: autopilot on wings level / holding the current bank (both at the current speed), bank and speed in
-// steps, off. Condor reads the keyboard itself (DirectInput) and also sees these keys, so the defaults are keys its default
-// assignments (controls.ini) leave free: 5 6 7 8 9 R U; keys.txt changes them. Only while a Condor window has the focus and Ctrl
-// and Alt are up (Ctrl+Shift+R is the performance overlay). Bank / speed keys repeat while held.
-enum { AK_LEVEL, AK_BANK, AK_LEFT, AK_RIGHT, AK_SLOWER, AK_FASTER, AK_OFF, AK_N };
+// steps, off, status line hidden / shown. Condor reads the keyboard itself (DirectInput) and also sees these keys, so the defaults
+// are keys its default assignments (controls.ini) leave free: 5 6 7 8 9, with Shift for the speed (Shift+7 / Shift+8) and the
+// status line (Shift+9); keys.txt changes them. A key without "shift+" acts only with Shift up, one with it only with Shift down,
+// and only when the key itself goes down (pressing Shift while holding 7 does nothing). Only while a Condor window has the focus
+// and Ctrl and Alt are up (Ctrl+Shift+R is the performance overlay). Bank / speed keys repeat while held.
+enum { AK_LEVEL, AK_BANK, AK_LEFT, AK_RIGHT, AK_SLOWER, AK_FASTER, AK_OFF, AK_SHOW, AK_N };
+#define AK_SHIFT 0x100                                            // in g_akVk: with Shift
 static const struct { const char* name; const char* def; const char* help; } kApKey[AK_N] = {
-    {"ap_level",  "5", "autopilot on: wings level at the current speed (when on: level the wings, keep the speed)"},
-    {"ap_bank",   "6", "autopilot on: hold the bank and speed the glider has now"},
-    {"ap_left",   "7", "bank one step more to the left (from wings level: left turn; banked right: shallower)"},
-    {"ap_right",  "8", "bank one step more to the right"},
-    {"ap_slower", "r", "target speed one step lower"},
-    {"ap_faster", "u", "target speed one step higher"},
-    {"ap_off",    "9", "autopilot off (the stick is yours)"},
+    {"ap_level",  "5",       "autopilot on: wings level at the current speed (when on: level the wings, keep the speed)"},
+    {"ap_bank",   "6",       "autopilot on: hold the bank and speed the glider has now"},
+    {"ap_left",   "7",       "bank one step more to the left (from wings level: left turn; banked right: shallower)"},
+    {"ap_right",  "8",       "bank one step more to the right"},
+    {"ap_slower", "shift+7", "target speed one step lower"},
+    {"ap_faster", "shift+8", "target speed one step higher"},
+    {"ap_off",    "9",       "autopilot off (the stick is yours)"},
+    {"ap_show",   "shift+9", "hide / show the autopilot line (bottom left), e.g. for screenshots"},
 };
-static int g_akVk[AK_N]; static float g_akBankStep = 5, g_akSpeedStep = 5; static DWORD g_apOffTick;
+static int g_akVk[AK_N]; static float g_akBankStep = 5, g_akSpeedStep = 5; static DWORD g_apOffTick; static int g_apShow = 1;
+static int AkParse(const char* v) {                               // "7", "shift+7", "none" -> vk (| AK_SHIFT), 0 = none / unknown
+    int sh = !_strnicmp(v, "shift+", 6), vk;
+    if (!_stricmp(v, "none")) return 0;
+    vk = KeyVk(sh ? v + 6 : v);
+    return vk ? vk | (sh ? AK_SHIFT : 0) : 0;
+}
+#define KEYS_TXT_TAG "keys.txt v2"
+static void ApKeysWrite(const char* path) {
+    FILE* f = fopen(path, "w"); int i;
+    if (!f) return;
+    fprintf(f, "# " KEYS_TXT_TAG " - autopilot keys of the Condor 3 mod. One \"action key\" per line, # starts a comment. Changes are\n"
+               "# used within a few seconds; delete the file to get the defaults back.\n"
+               "# Keys: a..z, 0..9, f1..f12, up down left right pgup pgdn home end enter space tab back pause plus minus (numpad + -),\n"
+               "# 0xNN (a Windows virtual-key code), none; \"shift+\" in front = with Shift (without it: only with Shift up). Condor reads\n"
+               "# the keyboard itself and also sees these keys: use keys that have no function in your Condor controls (Setup >\n"
+               "# Controls). They work only while Ctrl and Alt are up.\n\n");
+    for (i = 0; i < AK_N; i++) fprintf(f, "%-11s %-8s # %s\n", kApKey[i].name, kApKey[i].def, kApKey[i].help);
+    fprintf(f, "bank_step   5        # degrees per press of ap_left / ap_right\nspeed_step  5        # km/h per press of ap_slower / ap_faster\n");
+    fclose(f);
+}
 static void ApKeysLoad(void) {                                    // keys.txt: read, or written with the defaults when missing
-    char path[MAX_PATH], line[256], k[32], v[32]; FILE* f; int i;
-    for (i = 0; i < AK_N; i++) g_akVk[i] = KeyVk(kApKey[i].def);
+    char path[MAX_PATH], line[256], k[32], v[32]; FILE* f; int i, first = 1;
+    for (i = 0; i < AK_N; i++) g_akVk[i] = AkParse(kApKey[i].def);
     g_akBankStep = 5; g_akSpeedStep = 5;
     _snprintf(path, sizeof path, "%s\\keys.txt", g_dir);
-    if (!(f = fopen(path, "r"))) {
-        if ((f = fopen(path, "w"))) {
-            fprintf(f, "# keys.txt - autopilot keys of the Condor 3 mod. One \"action key\" per line, # starts a comment. Changes are used\n"
-                       "# within a few seconds; delete the file to get the defaults back.\n"
-                       "# Keys: a..z, 0..9, f1..f12, up down left right pgup pgdn home end enter space tab back pause plus minus (numpad + -),\n"
-                       "# 0xNN (a Windows virtual-key code), none. Condor reads the keyboard itself and also sees these keys: use keys that have\n"
-                       "# no function in your Condor controls (Setup > Controls). They work only while Ctrl and Alt are up.\n\n");
-            for (i = 0; i < AK_N; i++) fprintf(f, "%-11s %-6s # %s\n", kApKey[i].name, kApKey[i].def, kApKey[i].help);
-            fprintf(f, "bank_step   5      # degrees per press of ap_left / ap_right\nspeed_step  5      # km/h per press of ap_slower / ap_faster\n");
-            fclose(f);
-        }
-        return;
-    }
+    if (!(f = fopen(path, "r"))) { ApKeysWrite(path); return; }
     while (fgets(line, sizeof line, f)) {
-        char* h = strchr(line, '#'); if (h) *h = 0;
+        char* h;
+        if (first) {                                              // the first version (R / U for the speed): replaced by the defaults
+            first = 0;
+            if (!strncmp(line, "# keys.txt - autopilot keys", 27)) { fclose(f); ApKeysWrite(path); RLog("keys.txt: first version replaced by the defaults"); return; }
+        }
+        if ((h = strchr(line, '#'))) *h = 0;
         if (sscanf(line, "%31s %31s", k, v) != 2) continue;
         if (!_stricmp(k, "bank_step")) { float s = (float)atof(v); if (s >= 1 && s <= 30) g_akBankStep = s; continue; }
         if (!_stricmp(k, "speed_step")) { float s = (float)atof(v); if (s >= 1 && s <= 50) g_akSpeedStep = s; continue; }
         for (i = 0; i < AK_N; i++) if (!_stricmp(k, kApKey[i].name)) {
-            g_akVk[i] = !_stricmp(v, "none") ? 0 : KeyVk(v);
+            g_akVk[i] = AkParse(v);
             if (!g_akVk[i] && _stricmp(v, "none")) RLog("keys.txt: unknown key '%s' for %s", v, k);
         }
     }
@@ -2139,6 +2156,7 @@ static void ApEngage(uint32_t o) {                                // switch on w
 static void ApKeyAction(int a) {
     uint32_t o = GliderObj(); float b;
     if (a == AK_OFF) { if (g_apOn) { g_apOn = 0; RLog("ap: off (key)"); } return; }
+    if (a == AK_SHOW) { g_apShow = !g_apShow; RLog("ap: status line %s", g_apShow ? "shown" : "hidden"); return; }
     if (!o) return;
     switch (a) {
     case AK_LEVEL: ApEngage(o); g_apMode = 1; g_apBank = 0; break;
@@ -2156,8 +2174,8 @@ static void ApKeyAction(int a) {
     RLog("ap: key %s -> bank %.0f, speed %.0f km/h (now ias %.0f, bank %.1f)", kApKey[a].name, g_apBank, g_apKmh, IasKmh(o), ApNowBank(o));
 }
 static void ApKeys(void) {                                        // once per frame (main thread)
-    static int loaded, prev[AK_N], wasOn; static DWORD lastCheck, nextRep[AK_N]; static FILETIME ft;
-    DWORD now = GetTickCount(); HWND fg = GetForegroundWindow(); DWORD pid = 0; int i, ok;
+    static int loaded, prevRaw[AK_N], prevAct[AK_N], wasOn; static DWORD lastCheck, nextRep[AK_N]; static FILETIME ft;
+    DWORD now = GetTickCount(); HWND fg = GetForegroundWindow(); DWORD pid = 0; int i, ok, shift;
     if (!loaded || now - lastCheck > 2000) {                      // keys.txt changed?
         char path[MAX_PATH]; WIN32_FILE_ATTRIBUTE_DATA fa; lastCheck = now;
         _snprintf(path, sizeof path, "%s\\keys.txt", g_dir);
@@ -2168,17 +2186,19 @@ static void ApKeys(void) {                                        // once per fr
     }
     if (fg) GetWindowThreadProcessId(fg, &pid);
     ok = pid == GetCurrentProcessId() && !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_MENU) & 0x8000);
-    for (i = 0; i < AK_N; i++) {
-        int down = ok && g_akVk[i] && (GetAsyncKeyState(g_akVk[i]) & 0x8000);
-        if (down && !prev[i]) { ApKeyAction(i); nextRep[i] = now + 500; }
-        else if (down && i >= AK_LEFT && i <= AK_FASTER && (int)(now - nextRep[i]) >= 0) { ApKeyAction(i); nextRep[i] = now + 200; }
-        prev[i] = down;
+    shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    for (i = 0; i < AK_N; i++) {                                  // raw: the key itself; act: with the right Shift state
+        int vk = g_akVk[i] & 0xff, raw = ok && vk && (GetAsyncKeyState(vk) & 0x8000), act = raw && shift == ((g_akVk[i] & AK_SHIFT) != 0);
+        if (act && !prevRaw[i]) { ApKeyAction(i); nextRep[i] = now + 500; }
+        else if (act && prevAct[i] && i >= AK_LEFT && i <= AK_FASTER && (int)(now - nextRep[i]) >= 0) { ApKeyAction(i); nextRep[i] = now + 200; }
+        prevRaw[i] = raw; prevAct[i] = act;
     }
     if (wasOn && !g_apOn) g_apOffTick = now;                      // (by key, Ctrl+Shift+A or cmd.txt)
     wasOn = g_apOn;
-    {   // status line (top left, with or without the performance overlay; it disappears when no frame refreshes it)
+    {   // status line (bottom left; it disappears when no frame refreshes it)
         char s[128] = "";
-        if (g_apOn && g_stickOn == 0) {
+        if (!g_apShow) ;
+        else if (g_apOn && g_stickOn == 0) {
             if (g_apMode == 0) _snprintf(s, sizeof s, "AP  heading %03.0f\xB0   %.0f km/h", g_apHdg, g_apKmh);
             else if (fabsf(g_apBank) < 0.5f) _snprintf(s, sizeof s, "AP  wings level   %.0f km/h", g_apKmh);
             else _snprintf(s, sizeof s, "AP  bank %.0f\xB0 %s   %.0f km/h", fabsf(g_apBank), g_apBank > 0 ? "right" : "left", g_apKmh);

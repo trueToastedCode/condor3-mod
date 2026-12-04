@@ -112,13 +112,15 @@ If something does not work, ask Claude (or another AI assistant) with the error 
 | 5 | autopilot on, wings level, at the current speed. When it is on: level the wings (the speed target stays) |
 | 6 | autopilot on, holding the bank and the speed the glider has right now (e.g. roll into a thermal, then press 6) |
 | 7 / 8 | bank 5° more to the left / right (from wings level 7 starts a left turn; banked right, 7 makes it shallower). Hold to repeat |
-| R / U | speed target 5 km/h lower / higher. Hold to repeat |
+| Shift+7 / Shift+8 | speed target 5 km/h lower / higher. Hold to repeat |
 | 9 | autopilot off: the stick is yours again at once |
+| Shift+9 | hide / show the autopilot line (e.g. for screenshots) |
 
-While it is on, a line at the top left shows what it holds, e.g. `AP  bank 20° right   95 km/h` (and `AP  off` for 3 s after
+While it is on, a line at the bottom left shows what it holds, e.g. `AP  bank 20° right   95 km/h` (and `AP  off` for 3 s after
 switching it off). Condor reads the keyboard itself and also sees these keys, so they are keys Condor's default controls leave free;
 if you use one of them in your Condor controls, choose others in `<Condor>\postfx\keys.txt` (written with the defaults on the first
-flight; also the step sizes). The keys work only while Condor has the focus and Ctrl and Alt are up.
+flight; also the step sizes; `shift+` in front of a key = with Shift). The keys work only while Condor has the focus and Ctrl and
+Alt are up.
 
 **Performance overlay** (Ctrl+Shift+R, or `perf on` in `cmd.txt`), updated twice a second:
 - frames: FPS now, average and the 1 % / 0.1 % lows (average frame rate of the slowest 1 % / 0.1 % of the frames, last 30 s),

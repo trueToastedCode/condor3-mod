@@ -94,7 +94,8 @@ camera columns (docs/C3VIEW.md), and `scripts/viewshots.sh <Condor>/postfx/posit
 | `stick AIL ELE` / `stick off` | holds the stick at fixed positions (-1..1; aileron + = roll right, elevator + = nose up). For tests |
 
 Keys while flying (defaults, changeable in `postfx\keys.txt`): **5** on / wings level, **6** on holding the current bank and speed,
-**7** / **8** bank 5° more left / right, **R** / **U** speed target -5 / +5 km/h, **9** off (see the main README). They act like
+**7** / **8** bank 5° more left / right, **Shift+7** / **Shift+8** speed target -5 / +5 km/h, **9** off, **Shift+9** hide / show the
+status line at the bottom left (see the main README). They act like
 `ap circle` / `ap speed` (a bank of 0 is wings level without a heading to hold; `ap straight` holds a heading) and log
 `ap: key ap_right -> bank 20, speed 95 km/h (now ias 94, bank 15.2)`.
 
