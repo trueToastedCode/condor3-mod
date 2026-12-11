@@ -7,7 +7,7 @@ add_compile_definitions(_WIN32_WINNT=0x0600 WINVER=0x0600)
 # Optionale Patches (per -DENABLE_...=OFF abschaltbar)
 option(ENABLE_MOVE_PATCHES       "Delphi Move/FastMM patches" OFF)
 option(ENABLE_HANGAR_PREVIEW_FIX "Hangar preview fix"         ON)
-option(ENABLE_LANDSCAPE_AXES_FIX "Landscape axes fix"         ON)
+option(ENABLE_LANDSCAPE_AXES_FIX "Landscape axes fix"         OFF)
 option(ENABLE_POSTFX             "Post-processing (SSAO, bloom, tone mapping)" ON)
 option(ENABLE_AGSTREAM           "Stream autogen from the 64-bit helper (c3helper.exe)" ON)
 
