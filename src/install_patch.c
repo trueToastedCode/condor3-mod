@@ -7,6 +7,9 @@ void InstallMovePatches(void);
 #ifdef ENABLE_HANGAR_PREVIEW_FIX
 void InstallHangarPreviewFix(void);
 #endif
+#ifdef ENABLE_LANDSCAPE_AXES_FIX
+void InstallLandscapeAxesFix(void);
+#endif
 #ifdef ENABLE_POSTFX
 void InstallPostFX(void);
 #endif
@@ -17,6 +20,9 @@ void InstallPatches(void) {
 #endif
 #ifdef ENABLE_HANGAR_PREVIEW_FIX
     InstallHangarPreviewFix();
+#endif
+#ifdef ENABLE_LANDSCAPE_AXES_FIX
+    InstallLandscapeAxesFix();
 #endif
 #ifdef ENABLE_POSTFX
     InstallPostFX();
